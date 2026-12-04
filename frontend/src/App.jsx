@@ -35,6 +35,29 @@ function App() {
     )
   )
 
+  // Milestone 4: Rust & WebAssembly Adapter state
+  const [adapterSpec, setAdapterSpec] = useState(null)
+  const [rustSource, setRustSource] = useState('')
+  const [compileResult, setCompileResult] = useState(null)
+  const [isAdapterLoading, setIsAdapterLoading] = useState(false)
+  const [adapterError, setAdapterError] = useState(null)
+  const [wasmInputPayload, setWasmInputPayload] = useState(
+    JSON.stringify(
+      {
+        full_name: 'Jane Doe',
+        email: 'jane.doe@example.com',
+        age: 28,
+      },
+      null,
+      2
+    )
+  )
+  const [wasmOutputPayload, setWasmOutputPayload] = useState(null)
+  const [wasmExecTime, setWasmExecTime] = useState(null)
+  const [isWasmExecuting, setIsWasmExecuting] = useState(false)
+  const [wasmExecError, setWasmExecError] = useState(null)
+  const [copiedRust, setCopiedRust] = useState(false)
+
   const checkBackend = async () => {
     setLoadingHealth(true)
     const startTime = performance.now()
@@ -229,6 +252,145 @@ function App() {
     }
   }
 
+  // Milestone 4: Generate Adapter Spec, Rust Source, and Compile to WebAssembly
+  const handleGenerateAndCompileAdapter = async () => {
+    if (!specV1.trim() || !specV2.trim()) {
+      setAdapterError('Please provide both Specification v1 and Specification v2.')
+      return
+    }
+
+    setIsAdapterLoading(true)
+    setAdapterError(null)
+
+    try {
+      // 1. Build Adapter Spec
+      let parsedSample = null
+      try {
+        if (samplePayloadText.trim()) parsedSample = JSON.parse(samplePayloadText)
+      } catch {
+        // use raw if invalid
+      }
+
+      let specRes
+      const specBody = JSON.stringify({
+        analysis: fixResult || null,
+        spec_v1: specV1,
+        spec_v2: specV2,
+        sample_request: parsedSample,
+        adapter_id: 'adapter_user_service',
+        source_api: '1.0.0',
+        target_api: '2.0.0',
+        target_path: '/users',
+        target_method: 'POST',
+      })
+      const headers = { 'Content-Type': 'application/json' }
+
+      try {
+        specRes = await fetch('/api/adapter/spec', { method: 'POST', headers, body: specBody })
+      } catch {
+        specRes = await fetch('http://127.0.0.1:8000/api/adapter/spec', { method: 'POST', headers, body: specBody })
+      }
+
+      if (!specRes.ok) {
+        const errJson = await specRes.json()
+        throw new Error(errJson.detail || `Spec generation failed: HTTP ${specRes.status}`)
+      }
+      const builtSpec = await specRes.json()
+      setAdapterSpec(builtSpec)
+
+      // 2. Synthesize Rust Source
+      let genRes
+      const genBody = JSON.stringify({ adapter_spec: builtSpec })
+      try {
+        genRes = await fetch('/api/adapter/generate', { method: 'POST', headers, body: genBody })
+      } catch {
+        genRes = await fetch('http://127.0.0.1:8000/api/adapter/generate', { method: 'POST', headers, body: genBody })
+      }
+
+      if (!genRes.ok) {
+        const errJson = await genRes.json()
+        throw new Error(errJson.detail || `Rust synthesis failed: HTTP ${genRes.status}`)
+      }
+      const genData = await genRes.json()
+      setRustSource(genData.rust_source)
+
+      // 3. Compile to WebAssembly (wasm32-wasip1)
+      let compRes
+      const compBody = JSON.stringify({
+        adapter_spec: builtSpec,
+        target: 'wasm32-wasip1',
+        release: false,
+      })
+      try {
+        compRes = await fetch('/api/adapter/compile', { method: 'POST', headers, body: compBody })
+      } catch {
+        compRes = await fetch('http://127.0.0.1:8000/api/adapter/compile', { method: 'POST', headers, body: compBody })
+      }
+
+      if (!compRes.ok) {
+        const errJson = await compRes.json()
+        throw new Error(errJson.detail || `WASM compilation failed: HTTP ${compRes.status}`)
+      }
+      const compData = await compRes.json()
+      setCompileResult(compData)
+      setActiveStudioTab('adapter')
+    } catch (err) {
+      console.error('Adapter build error:', err)
+      setAdapterError(err.message || 'Failed to generate and compile WebAssembly adapter.')
+    } finally {
+      setIsAdapterLoading(false)
+    }
+  }
+
+  // Milestone 4: Live Execution of JSON Payload in Compiled WebAssembly Module
+  const handleExecuteWasmAdapter = async () => {
+    setIsWasmExecuting(true)
+    setWasmExecError(null)
+    setWasmOutputPayload(null)
+
+    try {
+      let parsedInput
+      try {
+        parsedInput = JSON.parse(wasmInputPayload)
+      } catch {
+        throw new Error('Input payload is not valid JSON. Please check syntax.')
+      }
+
+      const adapterId = adapterSpec?.adapter_id || 'adapter_user_service'
+      let res
+      const body = JSON.stringify({
+        adapter_id: adapterId,
+        input_payload: parsedInput,
+      })
+      const headers = { 'Content-Type': 'application/json' }
+
+      try {
+        res = await fetch('/api/adapter/execute', { method: 'POST', headers, body })
+      } catch {
+        res = await fetch('http://127.0.0.1:8000/api/adapter/execute', { method: 'POST', headers, body })
+      }
+
+      const data = await res.json()
+      if (!res.ok || !data.success) {
+        throw new Error(data.error_message || data.detail || 'WebAssembly execution returned an error.')
+      }
+
+      setWasmOutputPayload(data.output_payload)
+      setWasmExecTime(data.execution_time_ms)
+    } catch (err) {
+      console.error('WASM execution error:', err)
+      setWasmExecError(err.message || 'Failed to execute WebAssembly module.')
+    } finally {
+      setIsWasmExecuting(false)
+    }
+  }
+
+  const copyRustToClipboard = () => {
+    navigator.clipboard.writeText(rustSource)
+    setCopiedRust(true)
+    setTimeout(() => setCopiedRust(false), 2000)
+  }
+
   const filteredChanges = diffResult?.changes?.filter((c) => {
     if (changeFilter === 'breaking') return c.category === 'BREAKING'
     if (changeFilter === 'non_breaking') return c.category === 'NON_BREAKING'
@@ -241,7 +403,7 @@ function App() {
       <header className="app-header">
         <div className="brand-badge">
           <span className="dot"></span>
-          <span>B.Tech CSE Capstone Project • Milestone 2 Active</span>
+          <span>B.Tech CSE Capstone Project • Milestone 4 Active</span>
         </div>
         <h1 className="app-title">APIBridge AI</h1>
         <p className="app-subtitle">
@@ -338,6 +500,13 @@ function App() {
                 setFixResult(null)
                 setDiffError(null)
                 setFixError(null)
+                setAdapterSpec(null)
+                setRustSource('')
+                setCompileResult(null)
+                setAdapterError(null)
+                setWasmOutputPayload(null)
+                setWasmExecTime(null)
+                setWasmExecError(null)
               }}
             >
               ✕ Clear
@@ -347,29 +516,39 @@ function App() {
               type="button"
               className="btn-secondary"
               onClick={handleRunDiff}
-              disabled={isDiffLoading || isFixLoading || !specV1 || !specV2}
+              disabled={isDiffLoading || isFixLoading || isAdapterLoading || !specV1 || !specV2}
             >
               {isDiffLoading ? 'Comparing Specs...' : '⚡ Run Structural Diff'}
             </button>
             <button
               id="run-fixes-btn"
               type="button"
-              className="btn-primary"
+              className="btn-secondary"
               onClick={handleRunCompatibilityAndFixes}
-              disabled={isFixLoading || isDiffLoading || !specV1 || !specV2}
+              disabled={isFixLoading || isDiffLoading || isAdapterLoading || !specV1 || !specV2}
             >
-              {isFixLoading ? 'Analyzing with Gemini...' : '🤖 Analyze Compatibility & Generate Fixes (Gemini)'}
+              {isFixLoading ? 'Analyzing with Gemini...' : '🤖 Analyze Compatibility (Gemini)'}
+            </button>
+            <button
+              id="run-adapter-btn"
+              type="button"
+              className="btn-primary"
+              style={{ background: 'linear-gradient(135deg, #ea580c 0%, #c2410c 100%)', borderColor: 'rgba(251, 146, 60, 0.4)' }}
+              onClick={handleGenerateAndCompileAdapter}
+              disabled={isAdapterLoading || isFixLoading || isDiffLoading || !specV1 || !specV2}
+            >
+              {isAdapterLoading ? 'Compiling to WASM...' : '🦀 Generate & Compile WASM Adapter'}
             </button>
           </div>
         </div>
 
         {/* Error Notifications */}
-        {(diffError || fixError) && (
+        {(diffError || fixError || adapterError) && (
           <div className="diff-error-banner" id="diff-error-message">
             <span style={{ fontSize: '18px' }}>⚠️</span>
             <div>
-              <div className="error-title">Analysis / Validation Error</div>
-              <div>{diffError || fixError}</div>
+              <div className="error-title">Analysis / Compilation Error</div>
+              <div>{diffError || fixError || adapterError}</div>
             </div>
           </div>
         )}
@@ -454,8 +633,8 @@ function App() {
         </div>
       </section>
 
-      {/* Results View Tabs (if either Fixes or Diff results exist) */}
-      {(fixResult || diffResult) && (
+      {/* Results View Tabs (if Fixes, Diff, or Adapter results exist) */}
+      {(fixResult || diffResult || adapterSpec || compileResult) && (
         <div className="studio-tabs-row">
           <button
             className={`studio-tab-btn ${activeStudioTab === 'fixes' ? 'active' : ''}`}
@@ -468,6 +647,12 @@ function App() {
             onClick={() => setActiveStudioTab('diff')}
           >
             📊 Structural Diff Details {diffResult ? `(${diffResult.total_changes})` : ''}
+          </button>
+          <button
+            className={`studio-tab-btn ${activeStudioTab === 'adapter' ? 'active' : ''}`}
+            onClick={() => setActiveStudioTab('adapter')}
+          >
+            🦀 Rust & WebAssembly Adapter (Milestone 4) {adapterSpec ? `(${adapterSpec.rules.length} rules)` : ''}
           </button>
         </div>
       )}
@@ -771,6 +956,245 @@ function App() {
         </section>
       )}
 
+      {/* TAB 3: Rust & WebAssembly Adapter Studio (Milestone 4) */}
+      {activeStudioTab === 'adapter' && (
+        <section className="diff-results-card" id="adapter-studio-card">
+          {/* Header Banner */}
+          <div className="adapter-overview-banner">
+            <div className="adapter-overview-info">
+              <div className="adapter-title">
+                <span>🦀 Rust Adapter Synthesis & WebAssembly Compiler</span>
+                <span className="wasm-target-badge">{compileResult?.target || 'wasm32-wasip1'}</span>
+              </div>
+              <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-secondary)' }}>
+                Deterministic Rust code synthesized from validated compatibility mappings and compiled to native WebAssembly.
+              </p>
+            </div>
+            <div className="adapter-actions-row">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={handleGenerateAndCompileAdapter}
+                disabled={isAdapterLoading || !specV1 || !specV2}
+              >
+                {isAdapterLoading ? 'Recompiling...' : '⚡ Recompile WASM Adapter'}
+              </button>
+              {compileResult?.success && (
+                <a
+                  href={`http://127.0.0.1:8000/api/adapter/${adapterSpec?.adapter_id || 'adapter_user_service'}/wasm`}
+                  download
+                  className="btn-primary"
+                  style={{ background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)', textDecoration: 'none' }}
+                >
+                  ⬇ Download .wasm Module
+                </a>
+              )}
+            </div>
+          </div>
+
+          {/* Compilation Metrics Cards */}
+          <div className="adapter-metrics-grid">
+            <div className={`adapter-metric-card ${compileResult?.success ? 'success' : ''}`}>
+              <span className="adapter-metric-label">Compilation Status</span>
+              <span className={`adapter-metric-value ${compileResult?.success ? 'success' : ''}`}>
+                {isAdapterLoading ? 'COMPILING...' : compileResult?.success ? 'COMPILED' : compileResult ? 'FAILED' : 'READY'}
+              </span>
+            </div>
+
+            <div className="adapter-metric-card">
+              <span className="adapter-metric-label">Target Architecture</span>
+              <span className="adapter-metric-value highlight">
+                {compileResult?.target || 'wasm32-wasip1'}
+              </span>
+            </div>
+
+            <div className="adapter-metric-card">
+              <span className="adapter-metric-label">Module Binary Size</span>
+              <span className="adapter-metric-value">
+                {compileResult?.wasm_size_bytes
+                  ? `${(compileResult.wasm_size_bytes / 1024).toFixed(1)} KB`
+                  : '—'}
+              </span>
+            </div>
+
+            <div className="adapter-metric-card">
+              <span className="adapter-metric-label">Cargo Build Time</span>
+              <span className="adapter-metric-value">
+                {compileResult?.build_duration_ms
+                  ? `${compileResult.build_duration_ms} ms`
+                  : '—'}
+              </span>
+            </div>
+
+            <div className="adapter-metric-card">
+              <span className="adapter-metric-label">Validated Rules</span>
+              <span className="adapter-metric-value highlight">
+                {adapterSpec?.rules?.length || 0}
+              </span>
+            </div>
+          </div>
+
+          {/* Section 1: Approved Transformation Rules */}
+          {adapterSpec && adapterSpec.rules.length > 0 && (
+            <div style={{ marginBottom: '28px' }}>
+              <h3 className="section-title" style={{ fontSize: '18px', marginBottom: '12px' }}>
+                📋 Approved Transformation Mappings (Adapter Specification)
+              </h3>
+              <div className="rules-table-container">
+                <table className="rules-table">
+                  <thead>
+                    <tr>
+                      <th>Rule ID</th>
+                      <th>Action</th>
+                      <th>Direction</th>
+                      <th>Field Mapping</th>
+                      <th>Description</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {adapterSpec.rules.map((rule) => (
+                      <tr key={rule.rule_id}>
+                        <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{rule.rule_id}</td>
+                        <td>
+                          <span className="rule-action-badge">{rule.action}</span>
+                        </td>
+                        <td style={{ textTransform: 'uppercase', fontSize: '11px', color: 'var(--text-muted)' }}>
+                          {rule.direction}
+                        </td>
+                        <td style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}>
+                          {rule.from_field && rule.to_field && (
+                            <span>{rule.from_field} &rarr; <strong style={{ color: '#38bdf8' }}>{rule.to_field}</strong></span>
+                          )}
+                          {rule.from_field && rule.to_fields && (
+                            <span>{rule.from_field} &rarr; <strong style={{ color: '#38bdf8' }}>[{rule.to_fields.join(', ')}]</strong></span>
+                          )}
+                          {rule.from_fields && rule.to_field && (
+                            <span>[{rule.from_fields.join(', ')}] &rarr; <strong style={{ color: '#38bdf8' }}>{rule.to_field}</strong></span>
+                          )}
+                          {rule.target_type && (
+                            <span style={{ color: '#fb923c' }}> ({rule.target_type})</span>
+                          )}
+                          {rule.action === 'set_default' && (
+                            <span>Set <strong style={{ color: '#38bdf8' }}>{rule.to_field}</strong> = &quot;{rule.default_value}&quot;</span>
+                          )}
+                        </td>
+                        <td>{rule.description}</td>
+                        <td>
+                          <span className="safety-badge validated">
+                            ✓ {rule.validation_status}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* Section 2: Interactive WebAssembly Live Execution */}
+          <div className="wasm-runner-card">
+            <div className="wasm-runner-header">
+              <div className="wasm-runner-title">
+                <span>⚡ Live WebAssembly Payload Execution (Wasmtime)</span>
+              </div>
+              {wasmExecTime !== null && (
+                <span className="wasm-exec-time-pill">
+                  ⚡ WASM Latency: {wasmExecTime.toFixed(2)} ms
+                </span>
+              )}
+            </div>
+            <p style={{ margin: '0 0 16px 0', fontSize: '13px', color: 'var(--text-secondary)' }}>
+              Test real transformation in the compiled WebAssembly module. Payloads pass through WASI stdin and the converted JSON returns via stdout.
+            </p>
+
+            {wasmExecError && (
+              <div className="diff-error-banner" style={{ marginBottom: '16px' }}>
+                <span>⚠️</span>
+                <div>{wasmExecError}</div>
+              </div>
+            )}
+
+            <div className="wasm-runner-grid">
+              <div className="wasm-runner-col">
+                <span className="wasm-runner-label">Legacy Client Request (v1 JSON)</span>
+                <textarea
+                  className="wasm-payload-textarea"
+                  value={wasmInputPayload}
+                  onChange={(e) => setWasmInputPayload(e.target.value)}
+                  placeholder='{"full_name": "Alan Turing", "age": 41}'
+                />
+              </div>
+
+              <div className="wasm-arrow-col">
+                <button
+                  type="button"
+                  className="wasm-exec-btn"
+                  onClick={handleExecuteWasmAdapter}
+                  disabled={isWasmExecuting || !compileResult?.success}
+                >
+                  {isWasmExecuting ? 'Running...' : '▶ Execute in WASM'}
+                </button>
+                <span style={{ fontSize: '11px', color: 'var(--text-muted)', textAlign: 'center' }}>
+                  Wasmtime WASI
+                </span>
+              </div>
+
+              <div className="wasm-runner-col">
+                <span className="wasm-runner-label">Transformed v2 Payload (WASM Output)</span>
+                {wasmOutputPayload ? (
+                  <pre className="wasm-output-pre">
+                    {JSON.stringify(wasmOutputPayload, null, 2)}
+                  </pre>
+                ) : (
+                  <div className="wasm-output-empty">
+                    <span>Click &quot;Execute in WASM&quot; to transform payload via WebAssembly module</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Section 3: Generated Rust Source Code */}
+          {rustSource && (
+            <div className="rust-inspector-container">
+              <div className="rust-inspector-header">
+                <div className="rust-inspector-title">
+                  <span>🦀 Synthesized Rust Source Code (src/main.rs)</span>
+                  <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                    serde_json • Safe Type Coercion • WASI stdio
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: '6px 12px', fontSize: '12px' }}
+                  onClick={copyRustToClipboard}
+                >
+                  {copiedRust ? '✓ Copied!' : '📋 Copy Source'}
+                </button>
+              </div>
+              <pre className="rust-code-pre">
+                <code>{rustSource}</code>
+              </pre>
+            </div>
+          )}
+
+          {/* Section 4: Cargo Build Diagnostics */}
+          {compileResult?.cargo_logs && (
+            <details className="cargo-logs-container">
+              <summary className="cargo-logs-summary">
+                ⚙️ View Cargo Compiler Logs & Build Diagnostics
+              </summary>
+              <pre className="cargo-logs-pre">
+                {compileResult.cargo_logs}
+              </pre>
+            </details>
+          )}
+        </section>
+      )}
+
       {/* Architectural Pipeline Milestones */}
       <section className="section-title-wrap">
         <h2 className="section-title">System Pipeline & Architecture</h2>
@@ -796,7 +1220,7 @@ function App() {
           </div>
 
           <div className="pipeline-card">
-            <span className="pipeline-step-badge step-active">Milestone 3 • Active</span>
+            <span className="pipeline-step-badge step-active">Milestone 3 • Complete</span>
             <h3>Gemini Compatibility & Fix Reasoner</h3>
             <p>
               AI-driven reasoning to infer suspected renames, evaluate backward compatibility, generate safe transformations, and validate payloads.
@@ -804,10 +1228,18 @@ function App() {
           </div>
 
           <div className="pipeline-card">
-            <span className="pipeline-step-badge step-upcoming">Milestone 4 & 5 • Planned</span>
-            <h3>Wasm Adapter & Runtime Proxy</h3>
+            <span className="pipeline-step-badge step-active">Milestone 4 • Complete</span>
+            <h3>Wasm Adapter & Compilation</h3>
             <p>
-              Compiling synthesized Rust adapters into portable WebAssembly modules for high-performance traffic mediation.
+              Compiles synthesized Rust adapters into wasm32-wasip1 WebAssembly modules with real-time Wasmtime execution.
+            </p>
+          </div>
+
+          <div className="pipeline-card">
+            <span className="pipeline-step-badge step-upcoming">Milestone 5 • Planned</span>
+            <h3>Runtime Compatibility Proxy</h3>
+            <p>
+              Transparent reverse proxy applying WebAssembly adapters dynamically to mediate live API traffic.
             </p>
           </div>
         </div>
@@ -817,6 +1249,26 @@ function App() {
       <section className="endpoints-card">
         <h3 className="section-title" style={{ fontSize: '20px' }}>Backend API Quick Links</h3>
         <div className="endpoint-list">
+          <div className="endpoint-row">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <span className="endpoint-badge" style={{ background: 'rgba(234, 88, 12, 0.2)', color: '#fb923c' }}>POST</span>
+              <span className="endpoint-path">/api/adapter/compile</span>
+            </div>
+            <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
+              Compiles synthesized Rust adapter into a real wasm32-wasip1 WebAssembly module
+            </span>
+          </div>
+
+          <div className="endpoint-row">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <span className="endpoint-badge" style={{ background: 'rgba(16, 185, 129, 0.2)', color: '#34d399' }}>POST</span>
+              <span className="endpoint-path">/api/adapter/execute</span>
+            </div>
+            <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
+              Executes compiled WASM module with sample JSON payload via Wasmtime
+            </span>
+          </div>
+
           <div className="endpoint-row">
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
               <span className="endpoint-badge" style={{ background: 'rgba(99, 102, 241, 0.2)', color: '#a5b4fc' }}>POST</span>

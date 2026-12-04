@@ -5,10 +5,11 @@ and the OpenAPI structural diff engine API.
 """
 
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 import os
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from pathlib import Path
 from dotenv import load_dotenv
@@ -20,6 +21,20 @@ from compatibility import (
     AnalyzeFixesRequest,
     CompatibilityAnalysisResponse,
     analyze_and_generate_fixes,
+)
+from adapter_compiler import (
+    AdapterRuleSpec,
+    AdapterSpec,
+    CompileRequest,
+    CompileResult,
+    GenerateSourceRequest,
+    GenerateSourceResponse,
+    WasmExecuteRequest,
+    WasmExecuteResponse,
+    build_adapter_spec_from_analysis,
+    compile_adapter_to_wasm,
+    execute_wasm_adapter,
+    generate_rust_source,
 )
 
 
@@ -152,6 +167,175 @@ async def get_sample_specs() -> SamplesResponse:
         v2=v2_content,
         v1_filename="v1_user_service.yaml",
         v2_filename="v2_user_service.yaml",
+    )
+
+
+# ============================================================================
+# Milestone 4: WebAssembly Adapter Endpoints
+# ============================================================================
+
+class BuildSpecRequest(BaseModel):
+    analysis: Optional[CompatibilityAnalysisResponse] = None
+    spec_v1: Optional[str] = None
+    spec_v2: Optional[str] = None
+    sample_request: Optional[Dict[str, Any]] = None
+    adapter_id: Optional[str] = "adapter_user_service"
+    source_api: Optional[str] = "1.0.0"
+    target_api: Optional[str] = "2.0.0"
+    target_path: Optional[str] = "/users"
+    target_method: Optional[str] = "POST"
+
+
+class AdapterStatusResponse(BaseModel):
+    adapter_id: str
+    compiled: bool
+    wasm_path: Optional[str] = None
+    wasm_size_bytes: Optional[int] = None
+    target: str = "wasm32-wasip1"
+
+
+@app.post("/api/adapter/spec", response_model=AdapterSpec, tags=["WebAssembly Adapter"])
+@app.post("/adapter/spec", response_model=AdapterSpec, include_in_schema=False)
+async def generate_adapter_specification(payload: BuildSpecRequest) -> AdapterSpec:
+    """Builds a structured, validated Adapter Specification from compatibility analysis.
+
+    Rejects unsafe default value synthesis and unsupported mapping patterns.
+    """
+    try:
+        if payload.analysis:
+            analysis_data = payload.analysis
+        elif payload.spec_v1 and payload.spec_v2:
+            diff_summary = diff_engine.compare(payload.spec_v1, payload.spec_v2)
+            analysis_data = analyze_and_generate_fixes(
+                diff_summary=diff_summary,
+                v1_spec_raw=payload.spec_v1,
+                v2_spec_raw=payload.spec_v2,
+                sample_request=payload.sample_request,
+                target_path=payload.target_path or "/users",
+                target_method=payload.target_method or "POST",
+            )
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Either 'analysis' or both 'spec_v1' and 'spec_v2' must be supplied to build an adapter spec.",
+            )
+
+        spec = build_adapter_spec_from_analysis(
+            analysis=analysis_data,
+            adapter_id=payload.adapter_id or "adapter_user_service",
+            source_api=payload.source_api or "1.0.0",
+            target_api=payload.target_api or "2.0.0",
+            target_path=payload.target_path or "/users",
+            target_method=payload.target_method or "POST",
+        )
+        return spec
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to build adapter specification: {str(exc)}")
+
+
+@app.post("/api/adapter/generate", response_model=GenerateSourceResponse, tags=["WebAssembly Adapter"])
+@app.post("/adapter/generate", response_model=GenerateSourceResponse, include_in_schema=False)
+async def generate_source_code(payload: GenerateSourceRequest) -> GenerateSourceResponse:
+    """Generates clean, safe, type-preserving Rust adapter source code from an Adapter Specification."""
+    try:
+        rust_source = generate_rust_source(payload.adapter_spec)
+        return GenerateSourceResponse(
+            adapter_spec=payload.adapter_spec,
+            rust_source=rust_source,
+            supported_rules_count=len(payload.adapter_spec.rules),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to generate Rust adapter source: {str(exc)}")
+
+
+@app.post("/api/adapter/compile", response_model=CompileResult, tags=["WebAssembly Adapter"])
+@app.post("/adapter/compile", response_model=CompileResult, include_in_schema=False)
+async def compile_adapter(payload: CompileRequest) -> CompileResult:
+    """Compiles the Rust adapter into a real wasm32-wasip1 WebAssembly module via Cargo/rustc."""
+    try:
+        spec = payload.adapter_spec
+        if not spec:
+            adapter_id = payload.adapter_id or "adapter_user_service"
+            spec = AdapterSpec(adapter_id=adapter_id)
+
+        result = compile_adapter_to_wasm(
+            spec=spec,
+            target=payload.target,
+            release=payload.release,
+        )
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Adapter compilation error: {str(exc)}")
+
+
+@app.post("/api/adapter/execute", response_model=WasmExecuteResponse, tags=["WebAssembly Adapter"])
+@app.post("/adapter/execute", response_model=WasmExecuteResponse, include_in_schema=False)
+async def execute_adapter(payload: WasmExecuteRequest) -> WasmExecuteResponse:
+    """Executes the compiled WebAssembly adapter against a real JSON payload via Wasmtime."""
+    try:
+        result = execute_wasm_adapter(
+            adapter_id=payload.adapter_id,
+            input_payload=payload.input_payload,
+        )
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"WASM adapter runtime execution error: {str(exc)}")
+
+
+@app.get("/api/adapter/{adapter_id}/status", response_model=AdapterStatusResponse, tags=["WebAssembly Adapter"])
+@app.get("/adapter/{adapter_id}/status", response_model=AdapterStatusResponse, include_in_schema=False)
+async def get_adapter_status(adapter_id: str) -> AdapterStatusResponse:
+    """Checks the compilation status and binary metadata of a WebAssembly adapter artifact."""
+    adapters_dir = Path(__file__).parent / "adapters"
+    candidate_debug = adapters_dir / adapter_id / "target" / "wasm32-wasip1" / "debug" / f"{adapter_id}.wasm"
+    candidate_release = adapters_dir / adapter_id / "target" / "wasm32-wasip1" / "release" / f"{adapter_id}.wasm"
+
+    target_file = None
+    if candidate_release.exists():
+        target_file = candidate_release
+    elif candidate_debug.exists():
+        target_file = candidate_debug
+
+    if target_file and target_file.exists():
+        return AdapterStatusResponse(
+            adapter_id=adapter_id,
+            compiled=True,
+            wasm_path=str(target_file.resolve()),
+            wasm_size_bytes=target_file.stat().st_size,
+            target="wasm32-wasip1",
+        )
+    return AdapterStatusResponse(
+        adapter_id=adapter_id,
+        compiled=False,
+    )
+
+
+@app.get("/api/adapter/{adapter_id}/wasm", tags=["WebAssembly Adapter"])
+@app.get("/adapter/{adapter_id}/wasm", include_in_schema=False)
+async def download_adapter_wasm(adapter_id: str):
+    """Downloads the compiled .wasm WebAssembly module binary."""
+    adapters_dir = Path(__file__).parent / "adapters"
+    candidate_debug = adapters_dir / adapter_id / "target" / "wasm32-wasip1" / "debug" / f"{adapter_id}.wasm"
+    candidate_release = adapters_dir / adapter_id / "target" / "wasm32-wasip1" / "release" / f"{adapter_id}.wasm"
+
+    target_file = None
+    if candidate_release.exists():
+        target_file = candidate_release
+    elif candidate_debug.exists():
+        target_file = candidate_debug
+
+    if not target_file or not target_file.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Compiled WebAssembly module for '{adapter_id}' was not found. Please compile it first.",
+        )
+
+    return FileResponse(
+        path=str(target_file),
+        media_type="application/wasm",
+        filename=f"{adapter_id}.wasm",
     )
 
 

@@ -1,0 +1,3 @@
+# Ignore all build artifacts in adapters
+*/target/
+

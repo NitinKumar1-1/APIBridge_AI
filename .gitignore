@@ -53,3 +53,8 @@ pnpm-debug.log*
 *.swo
 .DS_Store
 Thumbs.db
+
+# Rust / WebAssembly artifacts
+target/
+**/target/
+
