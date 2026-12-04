@@ -4,6 +4,7 @@ Provides core FastAPI application, root status endpoint, health check,
 and the OpenAPI structural diff engine API.
 """
 
+import asyncio
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import os
@@ -11,12 +12,19 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 
 from diff_engine import DiffRequest, DiffSummary, OpenAPIDiffEngine
+from discovery import (
+    DiscoverAPIRequest,
+    DiscoverAPIResponse,
+    DiscoveryError,
+    LiveDiffRequest,
+    LiveDiffResponse,
+    OpenAPIDiscoveryService,
+)
 from compatibility import (
     AnalyzeFixesRequest,
     CompatibilityAnalysisResponse,
@@ -79,6 +87,7 @@ app.add_middleware(
 )
 
 diff_engine = OpenAPIDiffEngine()
+discovery_service = OpenAPIDiscoveryService()
 
 
 @app.get("/", response_model=RootResponse, tags=["General"])
@@ -118,6 +127,57 @@ async def compute_diff(payload: DiffRequest) -> DiffSummary:
         raise HTTPException(
             status_code=500,
             detail=f"Diff engine encountered an unexpected error: {str(exc)}",
+        )
+
+
+@app.post("/api/discover", response_model=DiscoverAPIResponse, tags=["OpenAPI Discovery"])
+@app.post("/discover", response_model=DiscoverAPIResponse, include_in_schema=False)
+async def discover_openapi_spec(payload: DiscoverAPIRequest) -> DiscoverAPIResponse:
+    """Discovers and validates an OpenAPI specification from a running API base URL."""
+    try:
+        metadata, spec, _ = await discovery_service.discover(
+            base_url=payload.base_url,
+            timeout_seconds=payload.timeout_seconds,
+        )
+        return DiscoverAPIResponse(metadata=metadata, spec=spec)
+    except DiscoveryError as disc_err:
+        raise HTTPException(status_code=disc_err.status_code, detail=disc_err.detail)
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="OpenAPI discovery encountered an internal error.",
+        )
+
+
+@app.post("/api/diff/live", response_model=LiveDiffResponse, tags=["Diff Engine", "OpenAPI Discovery"])
+@app.post("/diff/live", response_model=LiveDiffResponse, include_in_schema=False)
+async def compare_live_apis(payload: LiveDiffRequest) -> LiveDiffResponse:
+    """Discovers OpenAPI specs from two live API URLs and runs the structural diff engine."""
+    try:
+        (v1_meta, _, v1_raw), (v2_meta, _, v2_raw) = await asyncio.gather(
+            discovery_service.discover(
+                base_url=payload.v1_base_url,
+                timeout_seconds=payload.timeout_seconds,
+            ),
+            discovery_service.discover(
+                base_url=payload.v2_base_url,
+                timeout_seconds=payload.timeout_seconds,
+            ),
+        )
+        diff_summary = diff_engine.compare(v1_raw, v2_raw)
+        return LiveDiffResponse(
+            v1_metadata=v1_meta,
+            v2_metadata=v2_meta,
+            diff=diff_summary,
+        )
+    except DiscoveryError as disc_err:
+        raise HTTPException(status_code=disc_err.status_code, detail=disc_err.detail)
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Live API comparison encountered an internal error.",
         )
 
 

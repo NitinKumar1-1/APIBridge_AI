@@ -6,7 +6,7 @@
 //! Target API:   v2.0.0
 //! Target Route: /users [POST]
 //! Rules Count:  3
-//! Generated at: 2026-12-04T15:30:35.965767+00:00
+//! Generated at: 2026-12-04T17:51:38.572102+00:00
 
 use std::io::{self, Read};
 use serde_json::Value;
