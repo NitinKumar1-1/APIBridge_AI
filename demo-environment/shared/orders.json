@@ -1,0 +1,38 @@
+[
+  {
+    "order_id": 101,
+    "customer_name": "Rahul Sharma",
+    "total": 2500,
+    "status": "delivered"
+  },
+  {
+    "order_id": 102,
+    "customer_name": "Ananya Iyer",
+    "total": 1499,
+    "status": "shipped"
+  },
+  {
+    "order_id": 103,
+    "customer_name": "Vikram Patel",
+    "total": 4200,
+    "status": "processing"
+  },
+  {
+    "order_id": 104,
+    "customer_name": "Priya Nair",
+    "total": 850,
+    "status": "pending"
+  },
+  {
+    "order_id": 105,
+    "customer_name": "Arjun Mehta",
+    "total": 3150,
+    "status": "cancelled"
+  },
+  {
+    "order_id": 106,
+    "customer_name": "Sneha Kulkarni",
+    "total": 5790,
+    "status": "delivered"
+  }
+]
