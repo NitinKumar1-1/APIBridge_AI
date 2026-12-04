@@ -58,6 +58,41 @@ function App() {
   const [wasmExecError, setWasmExecError] = useState(null)
   const [copiedRust, setCopiedRust] = useState(false)
 
+  // Stage 5 & Final E2E Demo: Live API Discovery, Comparison, & Contract Verification state
+  const [v1Url, setV1Url] = useState('http://127.0.0.1:8001')
+  const [v2Url, setV2Url] = useState('http://127.0.0.1:8002')
+  const [v1ConnStatus, setV1ConnStatus] = useState('idle') // 'idle' | 'connecting' | 'connected' | 'error'
+  const [v2ConnStatus, setV2ConnStatus] = useState('idle')
+  const [v1Meta, setV1Meta] = useState(null)
+  const [v2Meta, setV2Meta] = useState(null)
+  const [v1ConnError, setV1ConnError] = useState(null)
+  const [v2ConnError, setV2ConnError] = useState(null)
+  const [isDiscovering, setIsDiscovering] = useState(false)
+  const [isLiveComparing, setIsLiveComparing] = useState(false)
+  const [liveCompareError, setLiveCompareError] = useState(null)
+  const [adapterDirection, setAdapterDirection] = useState('auto') // 'auto' | 'response' | 'request'
+  const [v1SampleEndpoint, setV1SampleEndpoint] = useState('/api/v1/orders/101')
+  const [v2SampleEndpoint, setV2SampleEndpoint] = useState('/api/v2/orders/101')
+  const [verifyResult, setVerifyResult] = useState(null)
+  const [isVerifying, setIsVerifying] = useState(false)
+  const [verifyError, setVerifyError] = useState(null)
+
+  const apiPost = async (path, payloadObj) => {
+    const body = JSON.stringify(payloadObj)
+    const headers = { 'Content-Type': 'application/json' }
+    let res
+    try {
+      res = await fetch(`/api${path}`, { method: 'POST', headers, body })
+    } catch {
+      res = await fetch(`http://127.0.0.1:8000/api${path}`, { method: 'POST', headers, body })
+    }
+    const data = await res.json()
+    if (!res.ok) {
+      throw new Error(data.detail || `Server error: HTTP ${res.status}`)
+    }
+    return data
+  }
+
   const checkBackend = async () => {
     setLoadingHealth(true)
     const startTime = performance.now()
@@ -216,12 +251,14 @@ function App() {
     }
 
     try {
+      const inferredTargetPath =
+        v2Meta?.paths?.find((p) => (v2Meta?.methods?.[p] || []).includes('POST')) || '/users'
       let res
       const body = JSON.stringify({
         spec_v1: specV1,
         spec_v2: specV2,
         sample_request: parsedSample,
-        target_path: '/users',
+        target_path: inferredTargetPath,
         target_method: 'POST',
       })
       const headers = { 'Content-Type': 'application/json' }
@@ -252,88 +289,249 @@ function App() {
     }
   }
 
-  // Milestone 4: Generate Adapter Spec, Rust Source, and Compile to WebAssembly
-  const handleGenerateAndCompileAdapter = async () => {
+  // Stage 5 / Step 2: Connect & Discover V1 and V2 APIs via Backend Discovery Service
+  const handleDiscoverApis = async () => {
+    if (!v1Url.trim() || !v2Url.trim()) {
+      setLiveCompareError('Please enter both Legacy V1 and Modern V2 base URLs.')
+      return
+    }
+
+    setIsDiscovering(true)
+    setLiveCompareError(null)
+    setV1ConnError(null)
+    setV2ConnError(null)
+    setV1ConnStatus('connecting')
+    setV2ConnStatus('connecting')
+
+    const [v1Res, v2Res] = await Promise.allSettled([
+      apiPost('/discover', { base_url: v1Url.trim() }),
+      apiPost('/discover', { base_url: v2Url.trim() }),
+    ])
+
+    if (v1Res.status === 'fulfilled') {
+      setV1ConnStatus('connected')
+      setV1Meta(v1Res.value.metadata)
+      setSpecV1(JSON.stringify(v1Res.value.spec, null, 2))
+      const firstV1ItemPath = v1Res.value.metadata?.paths?.find((p) => p.includes('{'))
+      if (firstV1ItemPath) {
+        setV1SampleEndpoint(firstV1ItemPath.replace(/\{[^}]+\}/g, '101'))
+      }
+    } else {
+      setV1ConnStatus('error')
+      setV1Meta(null)
+      setV1ConnError(v1Res.reason?.message || 'Unable to discover V1 OpenAPI specification.')
+    }
+
+    if (v2Res.status === 'fulfilled') {
+      setV2ConnStatus('connected')
+      setV2Meta(v2Res.value.metadata)
+      setSpecV2(JSON.stringify(v2Res.value.spec, null, 2))
+      const firstV2ItemPath = v2Res.value.metadata?.paths?.find((p) => p.includes('{'))
+      if (firstV2ItemPath) {
+        setV2SampleEndpoint(firstV2ItemPath.replace(/\{[^}]+\}/g, '101'))
+      }
+    } else {
+      setV2ConnStatus('error')
+      setV2Meta(null)
+      setV2ConnError(v2Res.reason?.message || 'Unable to discover V2 OpenAPI specification.')
+    }
+
+    if (v1Res.status === 'fulfilled' && v2Res.status === 'fulfilled') {
+      // Populate a clean starter sample payload if the discovered service uses Orders fields
+      const v1Schemas = JSON.stringify(v1Res.value.spec?.components?.schemas || {})
+      if (v1Schemas.includes('customer_name') && v1Schemas.includes('total')) {
+        setSamplePayloadText(
+          JSON.stringify(
+            {
+              customer_name: 'Kiran Rao',
+              total: 1850,
+              status: 'processing',
+            },
+            null,
+            2
+          )
+        )
+      }
+    }
+
+    setIsDiscovering(false)
+  }
+
+  // Stage 5 / Step 2: Compare Two Live APIs via POST /api/diff/live
+  const handleCompareLiveApis = async () => {
+    if (!v1Url.trim() || !v2Url.trim()) {
+      setLiveCompareError('Please enter both Legacy V1 and Modern V2 base URLs.')
+      return
+    }
+
+    setIsLiveComparing(true)
+    setLiveCompareError(null)
+    setDiffError(null)
+    setV1ConnError(null)
+    setV2ConnError(null)
+
+    try {
+      const liveData = await apiPost('/diff/live', {
+        v1_base_url: v1Url.trim(),
+        v2_base_url: v2Url.trim(),
+      })
+
+      setV1Meta(liveData.v1_metadata)
+      setV2Meta(liveData.v2_metadata)
+      setV1ConnStatus('connected')
+      setV2ConnStatus('connected')
+      setDiffResult(liveData.diff)
+      setActiveStudioTab('diff')
+
+      // Ensure specV1 & specV2 editors hold the discovered specs for Step 3 & Step 4
+      if (!specV1.trim() || !specV2.trim()) {
+        const [d1, d2] = await Promise.all([
+          apiPost('/discover', { base_url: v1Url.trim() }),
+          apiPost('/discover', { base_url: v2Url.trim() }),
+        ])
+        setSpecV1(JSON.stringify(d1.spec, null, 2))
+        setSpecV2(JSON.stringify(d2.spec, null, 2))
+      }
+    } catch (err) {
+      console.error('Live comparison error:', err)
+      setLiveCompareError(err.message || 'Live API comparison failed.')
+    } finally {
+      setIsLiveComparing(false)
+    }
+  }
+
+  // Step 5: Execute compiled WASM adapter against real V2 payload & verify V1 contract parity
+  const handleVerifyAdapterContract = async (overrideAdapterId = null, overrideV2Payload = null) => {
+    const targetAdapterId = overrideAdapterId || adapterSpec?.adapter_id
+    if (!targetAdapterId) {
+      setVerifyError('Please generate and compile a WebAssembly adapter first.')
+      return
+    }
+
+    setIsVerifying(true)
+    setVerifyError(null)
+
+    try {
+      const requestBody = {
+        adapter_id: targetAdapterId,
+      }
+
+      if (v1ConnStatus === 'connected' && v2ConnStatus === 'connected') {
+        requestBody.v1_base_url = v1Url.trim()
+        requestBody.v1_endpoint_path = v1SampleEndpoint.trim() || '/api/v1/orders/101'
+        requestBody.v2_base_url = v2Url.trim()
+        requestBody.v2_endpoint_path = v2SampleEndpoint.trim() || '/api/v2/orders/101'
+      } else if (overrideV2Payload) {
+        requestBody.v2_payload = overrideV2Payload
+      } else {
+        throw new Error('Connect live V1 & V2 services first so actual V2 and V1 payloads can be fetched for verification.')
+      }
+
+      const data = await apiPost('/adapter/verify', requestBody)
+      setVerifyResult(data)
+      if (data.v2_input) {
+        setWasmInputPayload(JSON.stringify(data.v2_input, null, 2))
+      }
+      if (data.wasm_output) {
+        setWasmOutputPayload(data.wasm_output)
+        setWasmExecTime(data.execution_time_ms)
+      }
+    } catch (err) {
+      console.error('Adapter verification error:', err)
+      setVerifyError(err.message || 'Failed to verify WebAssembly adapter against V1 contract.')
+    } finally {
+      setIsVerifying(false)
+    }
+  }
+
+  // Milestone 4 + Step 4: Generate Adapter Spec, Rust Source, Compile to WebAssembly, and Run
+  const handleGenerateAndCompileAdapter = async (overrideDirection = null) => {
     if (!specV1.trim() || !specV2.trim()) {
-      setAdapterError('Please provide both Specification v1 and Specification v2.')
+      setAdapterError('Please provide both Specification v1 and Specification v2 (discover live APIs or paste specs).')
       return
     }
 
     setIsAdapterLoading(true)
     setAdapterError(null)
+    setVerifyResult(null)
+    setVerifyError(null)
 
     try {
-      // 1. Build Adapter Spec
+      let currentAnalysis = fixResult
       let parsedSample = null
       try {
         if (samplePayloadText.trim()) parsedSample = JSON.parse(samplePayloadText)
       } catch {
-        // use raw if invalid
+        // ignore invalid optional sample
       }
 
-      let specRes
-      const specBody = JSON.stringify({
-        analysis: fixResult || null,
+      // Ensure compatibility rules exist first if user jumped straight to Fix generation
+      if (!currentAnalysis) {
+        const inferredTargetPath = v2Meta?.paths?.find((p) => (v2Meta?.methods?.[p] || []).includes('POST')) || '/users'
+        currentAnalysis = await apiPost('/analyze-fixes', {
+          spec_v1: specV1,
+          spec_v2: specV2,
+          sample_request: parsedSample,
+          target_path: inferredTargetPath,
+          target_method: 'POST',
+        })
+        setFixResult(currentAnalysis)
+      }
+
+      const chosenDirPref = typeof overrideDirection === 'string' ? overrideDirection : adapterDirection
+      const hasResponseRules = currentAnalysis?.items?.some(
+        (itm) => itm.is_response && itm.suggested_transformations?.length > 0
+      )
+      const effectiveDirection =
+        chosenDirPref === 'response' || chosenDirPref === 'request'
+          ? chosenDirPref
+          : hasResponseRules
+          ? 'response'
+          : null
+
+      const adapterId =
+        effectiveDirection === 'response'
+          ? 'adapter_compat_response'
+          : effectiveDirection === 'request'
+          ? 'adapter_compat_request'
+          : 'adapter_user_service'
+
+      // 1. Build Adapter Spec from validated compatibility rules
+      const builtSpec = await apiPost('/adapter/spec', {
+        analysis: currentAnalysis,
         spec_v1: specV1,
         spec_v2: specV2,
         sample_request: parsedSample,
-        adapter_id: 'adapter_user_service',
-        source_api: '1.0.0',
-        target_api: '2.0.0',
-        target_path: '/users',
-        target_method: 'POST',
+        adapter_id: adapterId,
+        source_api: effectiveDirection === 'response' ? (v2Meta?.version || '2.0.0') : (v1Meta?.version || '1.0.0'),
+        target_api: effectiveDirection === 'response' ? (v1Meta?.version || '1.0.0') : (v2Meta?.version || '2.0.0'),
+        target_path: effectiveDirection === 'response' ? v1SampleEndpoint : v2SampleEndpoint,
+        target_method: effectiveDirection === 'response' ? 'GET' : 'POST',
+        direction: effectiveDirection,
       })
-      const headers = { 'Content-Type': 'application/json' }
-
-      try {
-        specRes = await fetch('/api/adapter/spec', { method: 'POST', headers, body: specBody })
-      } catch {
-        specRes = await fetch('http://127.0.0.1:8000/api/adapter/spec', { method: 'POST', headers, body: specBody })
-      }
-
-      if (!specRes.ok) {
-        const errJson = await specRes.json()
-        throw new Error(errJson.detail || `Spec generation failed: HTTP ${specRes.status}`)
-      }
-      const builtSpec = await specRes.json()
       setAdapterSpec(builtSpec)
 
       // 2. Synthesize Rust Source
-      let genRes
-      const genBody = JSON.stringify({ adapter_spec: builtSpec })
-      try {
-        genRes = await fetch('/api/adapter/generate', { method: 'POST', headers, body: genBody })
-      } catch {
-        genRes = await fetch('http://127.0.0.1:8000/api/adapter/generate', { method: 'POST', headers, body: genBody })
-      }
-
-      if (!genRes.ok) {
-        const errJson = await genRes.json()
-        throw new Error(errJson.detail || `Rust synthesis failed: HTTP ${genRes.status}`)
-      }
-      const genData = await genRes.json()
+      const genData = await apiPost('/adapter/generate', { adapter_spec: builtSpec })
       setRustSource(genData.rust_source)
 
-      // 3. Compile to WebAssembly (wasm32-wasip1)
-      let compRes
-      const compBody = JSON.stringify({
+      // 3. Compile to real WebAssembly (wasm32-wasip1)
+      const compData = await apiPost('/adapter/compile', {
         adapter_spec: builtSpec,
         target: 'wasm32-wasip1',
         release: false,
       })
-      try {
-        compRes = await fetch('/api/adapter/compile', { method: 'POST', headers, body: compBody })
-      } catch {
-        compRes = await fetch('http://127.0.0.1:8000/api/adapter/compile', { method: 'POST', headers, body: compBody })
-      }
-
-      if (!compRes.ok) {
-        const errJson = await compRes.json()
-        throw new Error(errJson.detail || `WASM compilation failed: HTTP ${compRes.status}`)
-      }
-      const compData = await compRes.json()
       setCompileResult(compData)
       setActiveStudioTab('adapter')
+
+      if (!compData.success) {
+        throw new Error(compData.error_message || 'WebAssembly compilation failed.')
+      }
+
+      // 4. Execute & Verify in Wasmtime immediately when live APIs are connected in response mode
+      if (effectiveDirection === 'response' && v1ConnStatus === 'connected' && v2ConnStatus === 'connected') {
+        await handleVerifyAdapterContract(builtSpec.adapter_id)
+      }
     } catch (err) {
       console.error('Adapter build error:', err)
       setAdapterError(err.message || 'Failed to generate and compile WebAssembly adapter.')
@@ -470,6 +668,209 @@ function App() {
         </div>
       </section>
 
+      {/* Guided End-to-End Workflow Progress Strip */}
+      <section className="workflow-stepper-card">
+        <div className="workflow-stepper-title">End-to-End Compatibility Pipeline</div>
+        <div className="workflow-steps-row">
+          <div className={`workflow-step-pill ${v1ConnStatus === 'connected' && v2ConnStatus === 'connected' ? 'done' : isDiscovering ? 'active' : ''}`}>
+            <span>{v1ConnStatus === 'connected' && v2ConnStatus === 'connected' ? '✓' : '1.'}</span>
+            <span>Connect V1 &amp; V2</span>
+          </div>
+          <div className={`workflow-step-pill ${v1Meta && v2Meta ? 'done' : isDiscovering ? 'active' : ''}`}>
+            <span>{v1Meta && v2Meta ? '✓' : '2.'}</span>
+            <span>Discover Specs</span>
+          </div>
+          <div className={`workflow-step-pill ${diffResult ? 'done' : isLiveComparing || isDiffLoading ? 'active' : ''}`}>
+            <span>{diffResult ? '✓' : '3.'}</span>
+            <span>Compare APIs</span>
+          </div>
+          <div className={`workflow-step-pill ${diffResult ? 'done' : ''}`}>
+            <span>{diffResult ? '✓' : '4.'}</span>
+            <span>Breaking Changes</span>
+          </div>
+          <div className={`workflow-step-pill ${fixResult ? 'done' : isFixLoading ? 'active' : ''}`}>
+            <span>{fixResult ? '✓' : '5.'}</span>
+            <span>AI Compat Rules</span>
+          </div>
+          <div className={`workflow-step-pill ${compileResult?.success ? 'done' : isAdapterLoading ? 'active' : ''}`}>
+            <span>{compileResult?.success ? '✓' : '6.'}</span>
+            <span>Compile WASM</span>
+          </div>
+          <div className={`workflow-step-pill ${wasmOutputPayload ? 'done' : isWasmExecuting ? 'active' : ''}`}>
+            <span>{wasmOutputPayload ? '✓' : '7.'}</span>
+            <span>Execute WASM</span>
+          </div>
+          <div className={`workflow-step-pill ${verifyResult?.passed ? 'done' : isVerifying ? 'active' : ''}`}>
+            <span>{verifyResult?.passed ? '✓' : '8.'}</span>
+            <span>Verify V1 Contract</span>
+          </div>
+        </div>
+      </section>
+
+      {/* Stage 5 & E2E Demo: Live API Discovery & Comparison */}
+      <section className="live-discovery-card" id="live-discovery-card">
+        <div className="studio-header">
+          <div className="studio-title-wrap">
+            <span className="studio-badge" style={{ background: 'rgba(56, 189, 248, 0.15)', color: '#7dd3fc', borderColor: 'rgba(56, 189, 248, 0.35)' }}>
+              Live APIs • OpenAPI Discovery
+            </span>
+            <h2 className="studio-title">Live Service Connection &amp; API Discovery</h2>
+            <p className="studio-subtitle">
+              Connect directly through the APIBridge backend to running Legacy V1 and Modern V2 services, inspect discovered OpenAPI contracts, and compare versions.
+            </p>
+          </div>
+          <div className="studio-actions">
+            <button
+              id="discover-apis-btn"
+              type="button"
+              className="btn-secondary"
+              onClick={handleDiscoverApis}
+              disabled={isDiscovering || isLiveComparing}
+            >
+              {isDiscovering ? 'Discovering Specs...' : '🔌 Connect / Discover APIs'}
+            </button>
+            <button
+              id="compare-live-apis-btn"
+              type="button"
+              className="btn-primary"
+              onClick={handleCompareLiveApis}
+              disabled={isLiveComparing || isDiscovering}
+            >
+              {isLiveComparing ? 'Comparing Live APIs...' : '⚡ Compare Live APIs'}
+            </button>
+          </div>
+        </div>
+
+        {liveCompareError && (
+          <div className="diff-error-banner">
+            <span style={{ fontSize: '18px' }}>⚠️</span>
+            <div>
+              <div className="error-title">Live Discovery / Comparison Error</div>
+              <div>{liveCompareError}</div>
+            </div>
+          </div>
+        )}
+
+        <div className="discovery-inputs-grid">
+          {/* V1 Service Box */}
+          <div className={`discovery-service-box ${v1ConnStatus}`}>
+            <div className="discovery-service-header">
+              <span className="editor-title">
+                <span className="spec-tag spec-tag-v1">LEGACY V1</span>
+                Baseline Service URL
+              </span>
+              <span className={`discovery-status-pill ${v1ConnStatus}`}>
+                {v1ConnStatus === 'connected' && '● Connected'}
+                {v1ConnStatus === 'connecting' && '◌ Discovering'}
+                {v1ConnStatus === 'error' && '✕ Unreachable'}
+                {v1ConnStatus === 'idle' && '○ Not Connected'}
+              </span>
+            </div>
+            <input
+              id="v1-url-input"
+              type="text"
+              className="url-input"
+              value={v1Url}
+              onChange={(e) => setV1Url(e.target.value)}
+              placeholder="http://127.0.0.1:8001"
+            />
+            {v1ConnError && (
+              <div style={{ fontSize: '12px', color: '#fda4af' }}>⚠️ {v1ConnError}</div>
+            )}
+            {v1Meta && (
+              <div className="discovered-meta-box">
+                <div>
+                  <strong style={{ color: '#f8fafc' }}>{v1Meta.title || 'Unnamed API'}</strong>{' '}
+                  <span>(v{v1Meta.version || '?'} • OpenAPI {v1Meta.openapi_version})</span>
+                </div>
+                <div>Operations: <strong>{v1Meta.operations_count}</strong></div>
+                <div className="discovered-paths-row">
+                  {v1Meta.paths.map((p) => (
+                    <span key={p} className="discovered-path-chip">
+                      {(v1Meta.methods?.[p] || []).join('/')} {p}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* V2 Service Box */}
+          <div className={`discovery-service-box ${v2ConnStatus}`}>
+            <div className="discovery-service-header">
+              <span className="editor-title">
+                <span className="spec-tag spec-tag-v2">MODERN V2</span>
+                Target Service URL
+              </span>
+              <span className={`discovery-status-pill ${v2ConnStatus}`}>
+                {v2ConnStatus === 'connected' && '● Connected'}
+                {v2ConnStatus === 'connecting' && '◌ Discovering'}
+                {v2ConnStatus === 'error' && '✕ Unreachable'}
+                {v2ConnStatus === 'idle' && '○ Not Connected'}
+              </span>
+            </div>
+            <input
+              id="v2-url-input"
+              type="text"
+              className="url-input"
+              value={v2Url}
+              onChange={(e) => setV2Url(e.target.value)}
+              placeholder="http://127.0.0.1:8002"
+            />
+            {v2ConnError && (
+              <div style={{ fontSize: '12px', color: '#fda4af' }}>⚠️ {v2ConnError}</div>
+            )}
+            {v2Meta && (
+              <div className="discovered-meta-box">
+                <div>
+                  <strong style={{ color: '#f8fafc' }}>{v2Meta.title || 'Unnamed API'}</strong>{' '}
+                  <span>(v{v2Meta.version || '?'} • OpenAPI {v2Meta.openapi_version})</span>
+                </div>
+                <div>Operations: <strong>{v2Meta.operations_count}</strong></div>
+                <div className="discovered-paths-row">
+                  {v2Meta.paths.map((p) => (
+                    <span key={p} className="discovered-path-chip">
+                      {(v2Meta.methods?.[p] || []).join('/')} {p}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {diffResult && v1Meta && v2Meta && (
+          <div className="live-comparison-banner">
+            <div>
+              <div style={{ fontSize: '14px', fontWeight: 700, color: '#f8fafc' }}>
+                {v1Meta.title} (v{v1Meta.version}) &rarr; {v2Meta.title} (v{v2Meta.version})
+              </div>
+              <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                {diffResult.summary_message}
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={handleRunCompatibilityAndFixes}
+                disabled={isFixLoading || !specV1 || !specV2}
+              >
+                {isFixLoading ? 'Analyzing Compatibility...' : '🤖 Analyze Compatibility & Rules'}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => handleGenerateAndCompileAdapter()}
+                disabled={isAdapterLoading || !specV1 || !specV2}
+              >
+                {isAdapterLoading ? 'Compiling WASM...' : '🔧 Generate Compatibility Fix (WASM)'}
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+
       {/* Milestone 2: OpenAPI Diff Studio */}
       <section className="diff-studio-card">
         <div className="studio-header">
@@ -507,6 +908,8 @@ function App() {
                 setWasmOutputPayload(null)
                 setWasmExecTime(null)
                 setWasmExecError(null)
+                setVerifyResult(null)
+                setVerifyError(null)
               }}
             >
               ✕ Clear
@@ -695,6 +1098,16 @@ function App() {
                 <span className="stat-num" style={{ color: '#e11d48' }}>{fixResult.manual_intervention_count}</span>
                 <span className="stat-label">Manual Action</span>
               </div>
+              <button
+                id="generate-compat-fix-btn"
+                type="button"
+                className="btn-primary"
+                style={{ background: 'linear-gradient(135deg, #ea580c 0%, #c2410c 100%)', borderColor: 'rgba(251, 146, 60, 0.4)' }}
+                onClick={() => handleGenerateAndCompileAdapter()}
+                disabled={isAdapterLoading}
+              >
+                {isAdapterLoading ? 'Compiling WASM...' : '🔧 Generate Compatibility Fix (Rust & WASM)'}
+              </button>
             </div>
           </div>
 
@@ -831,6 +1244,9 @@ function App() {
                   {/* Generated Transformations */}
                   {item.suggested_transformations.length > 0 && (
                     <div className="transformations-tag-list">
+                      <span className={`direction-pill ${item.is_response ? 'response' : 'request'}`}>
+                        {item.is_response ? '📥 RESPONSE (V2 → V1)' : '📤 REQUEST (V1 → V2)'}
+                      </span>
                       <span style={{ fontSize: '12px', color: 'var(--text-muted)', fontWeight: 600 }}>
                         Applied Action:
                       </span>
@@ -882,6 +1298,14 @@ function App() {
                 <span className="stat-num" style={{ color: '#34d399' }}>{diffResult.non_breaking_count}</span>
                 <span className="stat-label">Non-Breaking</span>
               </div>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={handleRunCompatibilityAndFixes}
+                disabled={isFixLoading || !specV1 || !specV2}
+              >
+                {isFixLoading ? 'Analyzing Compatibility...' : '🤖 Analyze Compatibility & Rules'}
+              </button>
             </div>
           </div>
 
@@ -971,10 +1395,25 @@ function App() {
               </p>
             </div>
             <div className="adapter-actions-row">
+              <select
+                aria-label="Adapter Direction"
+                className="url-input"
+                style={{ width: 'auto', padding: '8px 12px', fontSize: '12px' }}
+                value={adapterDirection}
+                onChange={(e) => {
+                  const nextDir = e.target.value
+                  setAdapterDirection(nextDir)
+                  if (specV1 && specV2) handleGenerateAndCompileAdapter(nextDir)
+                }}
+              >
+                <option value="auto">Direction: Auto</option>
+                <option value="response">Response (V2 → V1 Client)</option>
+                <option value="request">Request (V1 → V2 Server)</option>
+              </select>
               <button
                 type="button"
                 className="btn-secondary"
-                onClick={handleGenerateAndCompileAdapter}
+                onClick={() => handleGenerateAndCompileAdapter()}
                 disabled={isAdapterLoading || !specV1 || !specV2}
               >
                 {isAdapterLoading ? 'Recompiling...' : '⚡ Recompile WASM Adapter'}
@@ -1092,6 +1531,109 @@ function App() {
               </div>
             </div>
           )}
+
+          {/* Section 1.5 (Step 5): Live Contract Verification Proof */}
+          <div className="contract-proof-card" id="contract-proof-card">
+            <div className="wasm-runner-header" style={{ marginBottom: 0 }}>
+              <div>
+                <div className="wasm-runner-title">
+                  <span>✅ Adapter Contract Verification (Live WASM Proof)</span>
+                </div>
+                <p style={{ margin: '4px 0 0 0', fontSize: '13px', color: 'var(--text-secondary)' }}>
+                  Fetches real payloads from running V1 &amp; V2 services via backend, executes the compiled <code>.wasm</code> binary in Wasmtime, and verifies exact parity with the legacy V1 contract.
+                </p>
+              </div>
+              <button
+                id="verify-wasm-contract-btn"
+                type="button"
+                className="btn-primary"
+                style={{ background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)', borderColor: 'rgba(52, 211, 153, 0.4)' }}
+                onClick={() => handleVerifyAdapterContract()}
+                disabled={isVerifying || !compileResult?.success}
+              >
+                {isVerifying ? 'Verifying in Wasmtime...' : '✅ Verify Adapter Against V1 Contract'}
+              </button>
+            </div>
+
+            <div className="contract-proof-controls">
+              <div>
+                <span className="wasm-runner-label">V1 Expected Endpoint Path</span>
+                <input
+                  type="text"
+                  className="url-input"
+                  value={v1SampleEndpoint}
+                  onChange={(e) => setV1SampleEndpoint(e.target.value)}
+                  placeholder="/api/v1/orders/101"
+                />
+              </div>
+              <div>
+                <span className="wasm-runner-label">V2 Source Endpoint Path</span>
+                <input
+                  type="text"
+                  className="url-input"
+                  value={v2SampleEndpoint}
+                  onChange={(e) => setV2SampleEndpoint(e.target.value)}
+                  placeholder="/api/v2/orders/101"
+                />
+              </div>
+            </div>
+
+            {verifyError && (
+              <div className="diff-error-banner">
+                <span>⚠️</span>
+                <div>{verifyError}</div>
+              </div>
+            )}
+
+            {verifyResult && (
+              <>
+                <div className={`verify-verdict-banner ${verifyResult.passed ? 'pass' : 'fail'}`}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                    <span className={`verify-verdict-badge ${verifyResult.passed ? 'pass' : 'fail'}`}>
+                      {verifyResult.passed ? 'PASS' : 'FAIL'}
+                    </span>
+                    <strong>
+                      {verifyResult.passed
+                        ? 'Compiled WASM adapter output matches the Legacy V1 contract 100%.'
+                        : 'WASM output did not match the expected Legacy V1 contract.'}
+                    </strong>
+                  </div>
+                  <span className="wasm-exec-time-pill">
+                    ⚡ Wasmtime Latency: {verifyResult.execution_time_ms.toFixed(2)} ms
+                  </span>
+                </div>
+
+                {verifyResult.differences && verifyResult.differences.length > 0 && (
+                  <ul className="validation-error-list">
+                    {verifyResult.differences.map((diffMsg, idx) => (
+                      <li key={idx}>⚠️ {diffMsg}</li>
+                    ))}
+                  </ul>
+                )}
+
+                <div className="contract-proof-grid">
+                  <div className="wasm-runner-col">
+                    <span className="wasm-runner-label">Modern V2 Response (WASM Input)</span>
+                    <pre className="payload-pre" style={{ margin: 0, height: '180px' }}>
+                      {JSON.stringify(verifyResult.v2_input, null, 2)}
+                    </pre>
+                  </div>
+                  <div className="wasm-runner-col">
+                    <span className="wasm-runner-label">Actual Compiled WASM Output</span>
+                    <pre className="wasm-output-pre" style={{ height: '180px' }}>
+                      {JSON.stringify(verifyResult.wasm_output, null, 2)}
+                    </pre>
+                  </div>
+                  <div className="wasm-runner-col">
+                    <span className="wasm-runner-label">Expected Legacy V1 Contract</span>
+                    <pre className="payload-pre" style={{ margin: 0, height: '180px', borderColor: 'rgba(56, 189, 248, 0.35)' }}>
+                      {JSON.stringify(verifyResult.expected_v1, null, 2)}
+                    </pre>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
 
           {/* Section 2: Interactive WebAssembly Live Execution */}
           <div className="wasm-runner-card">
@@ -1249,6 +1791,36 @@ function App() {
       <section className="endpoints-card">
         <h3 className="section-title" style={{ fontSize: '20px' }}>Backend API Quick Links</h3>
         <div className="endpoint-list">
+          <div className="endpoint-row">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <span className="endpoint-badge" style={{ background: 'rgba(56, 189, 248, 0.2)', color: '#7dd3fc' }}>POST</span>
+              <span className="endpoint-path">/api/discover</span>
+            </div>
+            <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
+              Discovers and validates live OpenAPI specs and metadata from running API base URLs
+            </span>
+          </div>
+
+          <div className="endpoint-row">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <span className="endpoint-badge" style={{ background: 'rgba(56, 189, 248, 0.2)', color: '#7dd3fc' }}>POST</span>
+              <span className="endpoint-path">/api/diff/live</span>
+            </div>
+            <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
+              Compares two live running APIs via OpenAPI discovery and structural diff engine
+            </span>
+          </div>
+
+          <div className="endpoint-row">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <span className="endpoint-badge" style={{ background: 'rgba(16, 185, 129, 0.2)', color: '#34d399' }}>POST</span>
+              <span className="endpoint-path">/api/adapter/verify</span>
+            </div>
+            <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
+              Verifies compiled WASM adapter output against live V1 &amp; V2 contract payloads
+            </span>
+          </div>
+
           <div className="endpoint-row">
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
               <span className="endpoint-badge" style={{ background: 'rgba(234, 88, 12, 0.2)', color: '#fb923c' }}>POST</span>
