@@ -244,6 +244,28 @@ class BuildSpecRequest(BaseModel):
     target_api: Optional[str] = "2.0.0"
     target_path: Optional[str] = "/users"
     target_method: Optional[str] = "POST"
+    direction: Optional[str] = None
+
+
+class WasmVerifyRequest(BaseModel):
+    adapter_id: str
+    v2_payload: Optional[Dict[str, Any]] = None
+    expected_v1_payload: Optional[Dict[str, Any]] = None
+    v1_base_url: Optional[str] = None
+    v1_endpoint_path: Optional[str] = "/api/v1/orders/101"
+    v2_base_url: Optional[str] = None
+    v2_endpoint_path: Optional[str] = "/api/v2/orders/101"
+
+
+class WasmVerifyResponse(BaseModel):
+    passed: bool
+    adapter_id: str
+    v2_input: Optional[Dict[str, Any]] = None
+    wasm_output: Optional[Dict[str, Any]] = None
+    expected_v1: Optional[Dict[str, Any]] = None
+    differences: List[str] = []
+    execution_time_ms: float = 0.0
+    error_message: Optional[str] = None
 
 
 class AdapterStatusResponse(BaseModel):
@@ -287,6 +309,7 @@ async def generate_adapter_specification(payload: BuildSpecRequest) -> AdapterSp
             target_api=payload.target_api or "2.0.0",
             target_path=payload.target_path or "/users",
             target_method=payload.target_method or "POST",
+            direction=payload.direction,
         )
         return spec
     except ValueError as val_err:
@@ -342,6 +365,90 @@ async def execute_adapter(payload: WasmExecuteRequest) -> WasmExecuteResponse:
         return result
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"WASM adapter runtime execution error: {str(exc)}")
+
+
+@app.post("/api/adapter/verify", response_model=WasmVerifyResponse, tags=["WebAssembly Adapter"])
+@app.post("/adapter/verify", response_model=WasmVerifyResponse, include_in_schema=False)
+async def verify_adapter_contract(payload: WasmVerifyRequest) -> WasmVerifyResponse:
+    """Fetches live sample payloads (if URLs supplied), runs the compiled WASM adapter
+    via Wasmtime, and verifies field-by-field parity against the expected V1 contract.
+    """
+    try:
+        v2_input = payload.v2_payload
+        expected_v1 = payload.expected_v1_payload
+
+        if v2_input is None and payload.v2_base_url:
+            fetched_v2 = await discovery_service.fetch_json_endpoint(
+                payload.v2_base_url,
+                payload.v2_endpoint_path or "/api/v2/orders/101",
+            )
+            if isinstance(fetched_v2, list) and fetched_v2:
+                fetched_v2 = fetched_v2[0]
+            if not isinstance(fetched_v2, dict):
+                raise HTTPException(status_code=400, detail="Fetched V2 sample payload must be a JSON object.")
+            v2_input = fetched_v2
+
+        if expected_v1 is None and payload.v1_base_url:
+            fetched_v1 = await discovery_service.fetch_json_endpoint(
+                payload.v1_base_url,
+                payload.v1_endpoint_path or "/api/v1/orders/101",
+            )
+            if isinstance(fetched_v1, list) and fetched_v1:
+                fetched_v1 = fetched_v1[0]
+            if not isinstance(fetched_v1, dict):
+                raise HTTPException(status_code=400, detail="Fetched V1 sample payload must be a JSON object.")
+            expected_v1 = fetched_v1
+
+        if v2_input is None or expected_v1 is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Both V2 input payload (or v2_base_url) and expected V1 payload (or v1_base_url) are required.",
+            )
+
+        exec_res = execute_wasm_adapter(
+            adapter_id=payload.adapter_id,
+            input_payload=v2_input,
+        )
+        if not exec_res.success or exec_res.output_payload is None:
+            return WasmVerifyResponse(
+                passed=False,
+                adapter_id=payload.adapter_id,
+                v2_input=v2_input,
+                wasm_output=exec_res.output_payload,
+                expected_v1=expected_v1,
+                differences=["WebAssembly execution failed."],
+                execution_time_ms=exec_res.execution_time_ms,
+                error_message=exec_res.error_message,
+            )
+
+        actual = exec_res.output_payload
+        differences: List[str] = []
+        all_keys = sorted(set(expected_v1.keys()) | set(actual.keys()))
+        for key in all_keys:
+            if key not in actual:
+                differences.append(f"Missing expected V1 key '{key}' (expected {expected_v1[key]!r}).")
+            elif key not in expected_v1:
+                differences.append(f"Unexpected extra key '{key}' in WASM output ({actual[key]!r}).")
+            elif actual[key] != expected_v1[key]:
+                differences.append(
+                    f"Value mismatch on '{key}': expected {expected_v1[key]!r}, got {actual[key]!r}."
+                )
+
+        return WasmVerifyResponse(
+            passed=len(differences) == 0,
+            adapter_id=payload.adapter_id,
+            v2_input=v2_input,
+            wasm_output=actual,
+            expected_v1=expected_v1,
+            differences=differences,
+            execution_time_ms=exec_res.execution_time_ms,
+        )
+    except DiscoveryError as disc_err:
+        raise HTTPException(status_code=disc_err.status_code, detail=disc_err.detail)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail="WASM verification encountered an internal error.")
 
 
 @app.get("/api/adapter/{adapter_id}/status", response_model=AdapterStatusResponse, tags=["WebAssembly Adapter"])

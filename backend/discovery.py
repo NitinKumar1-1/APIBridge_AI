@@ -316,14 +316,12 @@ class OpenAPIDiscoveryService:
         self.read_timeout = read_timeout
         self.transport = transport
 
-    async def discover(
+    async def _fetch_json_url(
         self,
-        base_url: str,
+        url: str,
         timeout_seconds: Optional[float] = None,
-    ) -> Tuple[DiscoveredAPIMetadata, Dict[str, Any], str]:
-        """Fetch /openapi.json from base_url and return (metadata, spec_dict, raw_json_str)."""
-        target = validate_and_build_openapi_url(base_url)
-
+    ) -> Any:
+        """Internal SSRF-safe async JSON GET helper shared across discovery operations."""
         effective_read = timeout_seconds if timeout_seconds is not None else self.read_timeout
         effective_connect = min(self.connect_timeout, effective_read)
         timeout_cfg = httpx.Timeout(timeout=effective_read, connect=effective_connect)
@@ -339,39 +337,58 @@ class OpenAPIDiscoveryService:
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
                 response = await client.get(
-                    target.openapi_url,
+                    url,
                     headers={"Accept": "application/json"},
                 )
         except httpx.TimeoutException as exc:
             raise DiscoveryTimeoutError(
-                f"Timed out fetching OpenAPI specification from '{target.openapi_url}'."
+                f"Timed out fetching JSON payload from '{url}'."
             ) from exc
         except httpx.ConnectError as exc:
             raise ServiceUnavailableError(
-                f"Unable to connect to target API at '{target.base_url}'."
+                f"Unable to connect to target API at '{url}'."
             ) from exc
         except httpx.RequestError as exc:
             raise ServiceUnavailableError(
-                f"Network request failed while discovering '{target.base_url}'."
+                f"Network request failed while calling '{url}'."
             ) from exc
 
         if 300 <= response.status_code < 400:
             raise UnsafeRedirectError(
-                f"Blocked HTTP redirect (status {response.status_code}) from '{target.openapi_url}'."
+                f"Blocked HTTP redirect (status {response.status_code}) from '{url}'."
             )
 
         if response.status_code != 200:
             raise UpstreamHTTPError(
-                f"Target OpenAPI endpoint '{target.openapi_url}' returned HTTP {response.status_code}."
+                f"Target endpoint '{url}' returned HTTP {response.status_code}."
             )
 
         try:
-            parsed_doc = response.json()
+            return response.json()
         except ValueError as exc:
             raise InvalidOpenAPIDocumentError(
-                f"Response from '{target.openapi_url}' is not valid JSON."
+                f"Response from '{url}' is not valid JSON."
             ) from exc
 
+    async def fetch_json_endpoint(
+        self,
+        base_url: str,
+        endpoint_path: str,
+        timeout_seconds: Optional[float] = None,
+    ) -> Any:
+        """Fetch an arbitrary JSON endpoint on a validated target base URL."""
+        target = validate_and_build_openapi_url(base_url)
+        clean_ep = "/" + endpoint_path.lstrip("/")
+        return await self._fetch_json_url(f"{target.base_url}{clean_ep}", timeout_seconds=timeout_seconds)
+
+    async def discover(
+        self,
+        base_url: str,
+        timeout_seconds: Optional[float] = None,
+    ) -> Tuple[DiscoveredAPIMetadata, Dict[str, Any], str]:
+        """Fetch /openapi.json from base_url and return (metadata, spec_dict, raw_json_str)."""
+        target = validate_and_build_openapi_url(base_url)
+        parsed_doc = await self._fetch_json_url(target.openapi_url, timeout_seconds=timeout_seconds)
         metadata = validate_and_extract_openapi_metadata(parsed_doc, target)
         raw_spec = json.dumps(parsed_doc)
         return metadata, parsed_doc, raw_spec
