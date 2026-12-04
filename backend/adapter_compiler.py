@@ -106,15 +106,22 @@ def build_adapter_spec_from_analysis(
     target_api: str = "2.0.0",
     target_path: str = "/users",
     target_method: str = "POST",
+    direction: Optional[str] = None,
 ) -> AdapterSpec:
     """Extracts approved, validated, and safe transformation mappings into a structured
 
     Adapter Specification. Rejects unvalidated or unsafe mappings.
+    Optional 'direction' ('request' or 'response') filters rules to a single flow direction.
     """
     rules: List[AdapterRuleSpec] = []
     rule_counter = 0
+    desired_dir = direction.lower() if direction in ("request", "response") else None
 
     for item in analysis.items:
+        item_direction = "response" if item.is_response else "request"
+        if desired_dir is not None and item_direction != desired_dir:
+            continue
+
         for instr in item.suggested_transformations:
             # Enforce safety check: reject unsafe mappings or missing information
             if not instr.is_safe:
@@ -127,13 +134,12 @@ def build_adapter_spec_from_analysis(
                     continue
 
             rule_counter += 1
-            direction = "response" if item.is_response else "request"
 
             rules.append(
                 AdapterRuleSpec(
                     rule_id=f"RULE-{rule_counter:04d}",
                     action=instr.action.value if hasattr(instr.action, "value") else str(instr.action),
-                    direction=direction,
+                    direction=item_direction,
                     from_field=instr.from_field,
                     to_field=instr.to_field,
                     from_fields=instr.from_fields,
@@ -162,10 +168,43 @@ def build_adapter_spec_from_analysis(
 # Step 3: Rust Adapter Source Code Generator
 # ============================================================================
 
+def _rust_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _rust_extract_expr(field: str) -> str:
+    esc = _rust_escape(field)
+    if "." in field:
+        return f'extract_field(obj, "{esc}")'
+    return f'obj.remove("{esc}")'
+
+
+def _rust_get_cloned_expr(field: str) -> str:
+    esc = _rust_escape(field)
+    if "." in field:
+        return f'get_field(obj, "{esc}").cloned()'
+    return f'obj.get("{esc}").cloned()'
+
+
+def _rust_get_mut_expr(field: str) -> str:
+    esc = _rust_escape(field)
+    if "." in field:
+        return f'get_field_mut(obj, "{esc}")'
+    return f'obj.get_mut("{esc}")'
+
+
+def _rust_insert_stmt(field: str, val_expr: str, indent: str = "        ") -> str:
+    esc = _rust_escape(field)
+    if "." in field:
+        return f'{indent}insert_field(obj, "{esc}", {val_expr});'
+    return f'{indent}obj.insert("{esc}".to_string(), {val_expr});'
+
+
 def generate_rust_source(spec: AdapterSpec) -> str:
     """Synthesizes high-performance, safe Rust code from an AdapterSpec using serde_json.
 
-    Supports:
+    Supports both flat keys and nested dot-separated field paths (e.g. 'customer.name')
+    across all six transformation actions:
     - rename_field
     - map_field
     - convert_type
@@ -177,25 +216,29 @@ def generate_rust_source(spec: AdapterSpec) -> str:
 
     for rule in spec.rules:
         action = rule.action
-        desc = rule.description.replace('"', '\\"')
 
         if action == "rename_field" and rule.from_field and rule.to_field:
+            extract_expr = _rust_extract_expr(rule.from_field)
+            insert_stmt = _rust_insert_stmt(rule.to_field, "val")
             rule_snippets.append(f"""    // {rule.rule_id}: Rename field '{rule.from_field}' -> '{rule.to_field}'
-    if let Some(val) = obj.remove("{rule.from_field}") {{
-        obj.insert("{rule.to_field}".to_string(), val);
+    if let Some(val) = {extract_expr} {{
+{insert_stmt}
     }}""")
 
         elif action == "map_field" and rule.from_field and rule.to_field:
+            get_expr = _rust_get_cloned_expr(rule.from_field)
+            insert_stmt = _rust_insert_stmt(rule.to_field, "val")
             rule_snippets.append(f"""    // {rule.rule_id}: Map field '{rule.from_field}' -> '{rule.to_field}'
-    if let Some(val) = obj.get("{rule.from_field}").cloned() {{
-        obj.insert("{rule.to_field}".to_string(), val);
+    if let Some(val) = {get_expr} {{
+{insert_stmt}
     }}""")
 
         elif action == "convert_type" and rule.from_field and rule.target_type:
             target_key = rule.to_field or rule.from_field
             target_type = rule.target_type.lower()
+            get_mut_expr = _rust_get_mut_expr(target_key)
             rule_snippets.append(f"""    // {rule.rule_id}: Convert field '{target_key}' to {target_type}
-    if let Some(val) = obj.get_mut("{target_key}") {{
+    if let Some(val) = {get_mut_expr} {{
         match "{target_type}" {{
             "string" => {{
                 let s = match val {{
@@ -234,36 +277,40 @@ def generate_rust_source(spec: AdapterSpec) -> str:
     }}""")
 
         elif action == "split_string" and rule.from_field and rule.to_fields:
-            delimiter = (rule.delimiter or " ").replace('"', '\\"')
+            delimiter = _rust_escape(rule.delimiter or " ")
+            extract_expr = _rust_extract_expr(rule.from_field)
             to_fields = rule.to_fields
             if len(to_fields) == 2:
+                ins0 = _rust_insert_stmt(to_fields[0], "Value::String(part0.to_string())")
+                ins1 = _rust_insert_stmt(to_fields[1], "Value::String(part1)")
                 rule_snippets.append(f"""    // {rule.rule_id}: Split '{rule.from_field}' into [{to_fields[0]}, {to_fields[1]}]
-    if let Some(Value::String(s)) = obj.remove("{rule.from_field}") {{
+    if let Some(Value::String(s)) = {extract_expr} {{
         let parts: Vec<&str> = s.split("{delimiter}").collect();
         let part0 = parts.get(0).copied().unwrap_or("");
         let part1 = if parts.len() > 1 {{ parts[1..].join("{delimiter}") }} else {{ String::new() }};
-        obj.insert("{to_fields[0]}".to_string(), Value::String(part0.to_string()));
-        obj.insert("{to_fields[1]}".to_string(), Value::String(part1));
+{ins0}
+{ins1}
     }}""")
             else:
                 fields_assign = "\n".join([
                     f"""        let part_{i} = parts.get({i}).copied().unwrap_or("");
-        obj.insert("{f}".to_string(), Value::String(part_{i}.to_string()));"""
+{_rust_insert_stmt(f, f"Value::String(part_{i}.to_string())")}"""
                     for i, f in enumerate(to_fields)
                 ])
                 rule_snippets.append(f"""    // {rule.rule_id}: Split '{rule.from_field}' into {to_fields}
-    if let Some(Value::String(s)) = obj.remove("{rule.from_field}") {{
+    if let Some(Value::String(s)) = {extract_expr} {{
         let parts: Vec<&str> = s.split("{delimiter}").collect();
 {fields_assign}
     }}""")
 
         elif action == "combine_fields" and rule.from_fields and rule.to_field:
-            delimiter = (rule.delimiter or " ").replace('"', '\\"')
-            fields_arr = ", ".join([f'"{f}"' for f in rule.from_fields])
+            delimiter = _rust_escape(rule.delimiter or " ")
+            fields_arr = ", ".join([f'"{_rust_escape(f)}"' for f in rule.from_fields])
+            insert_stmt = _rust_insert_stmt(rule.to_field, f'Value::String(parts_to_combine.join("{delimiter}"))')
             rule_snippets.append(f"""    // {rule.rule_id}: Combine [{fields_arr}] into '{rule.to_field}'
     let mut parts_to_combine = Vec::new();
     for field_name in &[{fields_arr}] {{
-        if let Some(val) = obj.remove(*field_name) {{
+        if let Some(val) = extract_field(obj, *field_name) {{
             let str_val = match val {{
                 Value::String(s) => s,
                 _ => val.to_string(),
@@ -272,14 +319,17 @@ def generate_rust_source(spec: AdapterSpec) -> str:
         }}
     }}
     if !parts_to_combine.is_empty() {{
-        obj.insert("{rule.to_field}".to_string(), Value::String(parts_to_combine.join("{delimiter}")));
+{insert_stmt}
     }}""")
 
         elif action == "set_default" and rule.to_field:
             def_val_json = json.dumps(rule.default_value if rule.default_value is not None else "")
+            esc_to = _rust_escape(rule.to_field)
+            missing_cond = f'get_field(obj, "{esc_to}").is_none()' if "." in rule.to_field else f'!obj.contains_key("{esc_to}")'
+            insert_stmt = _rust_insert_stmt(rule.to_field, f"serde_json::json!({def_val_json})")
             rule_snippets.append(f"""    // {rule.rule_id}: Set default value for '{rule.to_field}'
-    if !obj.contains_key("{rule.to_field}") {{
-        obj.insert("{rule.to_field}".to_string(), serde_json::json!({def_val_json}));
+    if {missing_cond} {{
+{insert_stmt}
     }}""")
 
     rules_body = "\n\n".join(rule_snippets) if rule_snippets else "    // No transformation rules defined\n"
@@ -296,6 +346,87 @@ def generate_rust_source(spec: AdapterSpec) -> str:
 
 use std::io::{{self, Read}};
 use serde_json::Value;
+
+#[allow(dead_code)]
+fn get_field<'a>(obj: &'a serde_json::Map<String, Value>, path: &str) -> Option<&'a Value> {{
+    if !path.contains('.') {{
+        return obj.get(path);
+    }}
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut current = obj.get(first)?;
+    for part in parts {{
+        current = current.as_object()?.get(part)?;
+    }}
+    Some(current)
+}}
+
+#[allow(dead_code)]
+fn get_field_mut<'a>(obj: &'a mut serde_json::Map<String, Value>, path: &str) -> Option<&'a mut Value> {{
+    if !path.contains('.') {{
+        return obj.get_mut(path);
+    }}
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut current = obj.get_mut(first)?;
+    for part in parts {{
+        current = current.as_object_mut()?.get_mut(part)?;
+    }}
+    Some(current)
+}}
+
+#[allow(dead_code)]
+fn remove_from_map(map: &mut serde_json::Map<String, Value>, parts: &[&str]) -> Option<Value> {{
+    if parts.is_empty() {{
+        return None;
+    }}
+    if parts.len() == 1 {{
+        return map.remove(parts[0]);
+    }}
+    let child_is_empty;
+    let extracted;
+    {{
+        let child_val = map.get_mut(parts[0])?;
+        let child_map = child_val.as_object_mut()?;
+        extracted = remove_from_map(child_map, &parts[1..]);
+        child_is_empty = child_map.is_empty();
+    }}
+    if child_is_empty {{
+        map.remove(parts[0]);
+    }}
+    extracted
+}}
+
+#[allow(dead_code)]
+fn extract_field(obj: &mut serde_json::Map<String, Value>, path: &str) -> Option<Value> {{
+    if !path.contains('.') {{
+        return obj.remove(path);
+    }}
+    let parts: Vec<&str> = path.split('.').collect();
+    remove_from_map(obj, &parts)
+}}
+
+#[allow(dead_code)]
+fn insert_field(obj: &mut serde_json::Map<String, Value>, path: &str, val: Value) {{
+    if !path.contains('.') {{
+        obj.insert(path.to_string(), val);
+        return;
+    }}
+    let parts: Vec<&str> = path.split('.').collect();
+    let mut current = obj;
+    for part in &parts[..parts.len() - 1] {{
+        let needs_init = !matches!(current.get(*part), Some(Value::Object(_)));
+        if needs_init {{
+            current.insert((*part).to_string(), Value::Object(serde_json::Map::new()));
+        }}
+        if let Some(Value::Object(next_map)) = current.get_mut(*part) {{
+            current = next_map;
+        }} else {{
+            return;
+        }}
+    }}
+    current.insert(parts[parts.len() - 1].to_string(), val);
+}}
 
 /// Transforms an incoming JSON payload adhering to the API v{spec.source_api} contract
 /// into a compliant API v{spec.target_api} format.

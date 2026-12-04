@@ -308,3 +308,131 @@ def test_adapter_api_endpoints(sample_adapter_spec):
     assert wasm_resp.content.startswith(b"\x00asm")
 
 
+def test_nested_dotted_path_wasm_compilation_and_execution(tmp_path):
+    """Verify Rust generator and Wasmtime execute nested dot-path transformations (V2 -> V1)."""
+    nested_spec = AdapterSpec(
+        adapter_id="test_nested_orders_resp",
+        version="0.1.0",
+        source_api="2.0.0",
+        target_api="1.0.0",
+        target_path="/api/v1/orders/101",
+        target_method="GET",
+        rules=[
+            AdapterRuleSpec(
+                rule_id="ORD-01",
+                action="rename_field",
+                direction="response",
+                from_field="id",
+                to_field="order_id",
+                description="Map V2 id back to V1 order_id",
+            ),
+            AdapterRuleSpec(
+                rule_id="ORD-02",
+                action="rename_field",
+                direction="response",
+                from_field="customer.name",
+                to_field="customer_name",
+                description="Flatten nested V2 customer.name to V1 customer_name",
+            ),
+            AdapterRuleSpec(
+                rule_id="ORD-03",
+                action="rename_field",
+                direction="response",
+                from_field="amount",
+                to_field="total",
+                description="Map V2 amount back to V1 total",
+            ),
+            AdapterRuleSpec(
+                rule_id="ORD-04",
+                action="rename_field",
+                direction="response",
+                from_field="order_status",
+                to_field="status",
+                description="Map V2 order_status back to V1 status",
+            ),
+        ],
+    )
+
+    compile_res = compile_adapter_to_wasm(
+        nested_spec,
+        target="wasm32-wasip1",
+        base_dir=tmp_path,
+        release=False,
+    )
+    assert compile_res.success is True, f"Compilation failed: {compile_res.error_message}"
+
+    v2_payload = {
+        "id": 101,
+        "customer": {"name": "Rahul Sharma"},
+        "amount": 2500,
+        "order_status": "delivered",
+    }
+    exec_res = execute_wasm_adapter(
+        wasm_file_path=compile_res.wasm_file_path,
+        input_payload=v2_payload,
+        adapter_id=nested_spec.adapter_id,
+    )
+    assert exec_res.success is True, f"WASM execution error: {exec_res.error_message}"
+    assert exec_res.output_payload == {
+        "order_id": 101,
+        "customer_name": "Rahul Sharma",
+        "total": 2500,
+        "status": "delivered",
+    }
+    assert "customer" not in exec_res.output_payload
+
+
+def test_adapter_verify_endpoint_pass_and_fail():
+    """Verify POST /api/adapter/verify compares real WASM output against expected V1 contract."""
+    from fastapi.testclient import TestClient
+    from main import app
+
+    client = TestClient(app)
+
+    spec = AdapterSpec(
+        adapter_id="test_verify_orders_resp",
+        source_api="2.0.0",
+        target_api="1.0.0",
+        rules=[
+            AdapterRuleSpec(rule_id="V-1", action="rename_field", direction="response", from_field="id", to_field="order_id", description="id"),
+            AdapterRuleSpec(rule_id="V-2", action="rename_field", direction="response", from_field="customer.name", to_field="customer_name", description="customer"),
+            AdapterRuleSpec(rule_id="V-3", action="rename_field", direction="response", from_field="amount", to_field="total", description="amount"),
+            AdapterRuleSpec(rule_id="V-4", action="rename_field", direction="response", from_field="order_status", to_field="status", description="status"),
+        ],
+    )
+    comp = client.post("/api/adapter/compile", json={"adapter_spec": spec.model_dump()})
+    assert comp.status_code == 200 and comp.json()["success"] is True
+
+    v2_in = {"id": 101, "customer": {"name": "Rahul Sharma"}, "amount": 2500, "order_status": "delivered"}
+    expected_v1 = {"order_id": 101, "customer_name": "Rahul Sharma", "total": 2500, "status": "delivered"}
+
+    pass_resp = client.post(
+        "/api/adapter/verify",
+        json={
+            "adapter_id": spec.adapter_id,
+            "v2_payload": v2_in,
+            "expected_v1_payload": expected_v1,
+        },
+    )
+    assert pass_resp.status_code == 200
+    pass_data = pass_resp.json()
+    assert pass_data["passed"] is True
+    assert pass_data["differences"] == []
+    assert pass_data["wasm_output"] == expected_v1
+
+    # Negative check: mismatched expected value must report FAIL with clear differences
+    fail_resp = client.post(
+        "/api/adapter/verify",
+        json={
+            "adapter_id": spec.adapter_id,
+            "v2_payload": v2_in,
+            "expected_v1_payload": {**expected_v1, "total": 9999},
+        },
+    )
+    assert fail_resp.status_code == 200
+    fail_data = fail_resp.json()
+    assert fail_data["passed"] is False
+    assert any("total" in d for d in fail_data["differences"])
+
+
+

@@ -351,3 +351,125 @@ def test_end_to_end_analyze_and_generate_fixes(engine):
     assert response.payload_validation is not None
     assert response.payload_validation.is_valid is True
 
+
+def test_version_migrated_routes_generate_directional_rules(engine):
+    """Verify paired version-prefixed routes (/api/v1/orders <-> /api/v2/orders)
+    yield both request (V1->V2) and response (V2->V1) compatibility rules including nested fields.
+    """
+    v1_spec = """
+    openapi: 3.1.0
+    info:
+      title: Orders V1
+      version: 1.0.0
+    paths:
+      /api/v1/orders:
+        get:
+          responses:
+            '200':
+              description: OK
+              content:
+                application/json:
+                  schema:
+                    type: array
+                    items:
+                      type: object
+                      required: [order_id, customer_name, total, status]
+                      properties:
+                        order_id: {type: integer}
+                        customer_name: {type: string}
+                        total: {type: integer}
+                        status: {type: string, enum: [pending, processing, shipped, delivered, cancelled]}
+        post:
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  type: object
+                  required: [customer_name, total]
+                  properties:
+                    customer_name: {type: string}
+                    total: {type: integer}
+                    status: {type: string, enum: [pending, processing, shipped, delivered, cancelled]}
+          responses:
+            '201':
+              description: Created
+    """
+    v2_spec = """
+    openapi: 3.1.0
+    info:
+      title: Orders V2
+      version: 2.0.0
+    paths:
+      /api/v2/orders:
+        get:
+          responses:
+            '200':
+              description: OK
+              content:
+                application/json:
+                  schema:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, customer, amount, order_status]
+                      properties:
+                        id: {type: integer}
+                        customer:
+                          type: object
+                          required: [name]
+                          properties:
+                            name: {type: string}
+                        amount: {type: integer}
+                        order_status: {type: string, enum: [pending, processing, shipped, delivered, cancelled]}
+        post:
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  type: object
+                  required: [customer, amount]
+                  properties:
+                    customer:
+                      type: object
+                      required: [name]
+                      properties:
+                        name: {type: string}
+                    amount: {type: integer}
+                    order_status: {type: string, enum: [pending, processing, shipped, delivered, cancelled]}
+          responses:
+            '201':
+              description: Created
+    """
+
+    diff = engine.compare(v1_spec, v2_spec)
+    res = analyze_and_generate_fixes(
+        diff_summary=diff,
+        v1_spec_raw=v1_spec,
+        v2_spec_raw=v2_spec,
+        sample_request={"customer_name": "Kiran Rao", "total": 1850, "status": "processing"},
+        target_path="/api/v2/orders",
+        target_method="post",
+    )
+
+    assert res.sample_request_transformed == {
+        "customer": {"name": "Kiran Rao"},
+        "amount": 1850,
+        "order_status": "processing",
+    }
+    assert res.payload_validation is not None
+    assert res.payload_validation.is_valid is True
+
+    resp_pairs = {
+        (t.from_field, t.to_field)
+        for item in res.items
+        if item.is_response
+        for t in item.suggested_transformations
+    }
+    assert ("id", "order_id") in resp_pairs
+    assert ("customer.name", "customer_name") in resp_pairs
+    assert ("amount", "total") in resp_pairs
+    assert ("order_status", "status") in resp_pairs
+
+

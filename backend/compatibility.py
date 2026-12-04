@@ -227,11 +227,84 @@ RESTRICTED_PII_KEYWORDS = {
 }
 
 
+def _has_nested_field(payload: Dict[str, Any], field_path: str) -> bool:
+    """Checks whether a flat or dot-separated field path exists in payload."""
+    if "." not in field_path:
+        return field_path in payload
+    cur: Any = payload
+    for part in field_path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return False
+        cur = cur[part]
+    return True
+
+
+def _get_nested_field(payload: Dict[str, Any], field_path: str) -> Tuple[bool, Any]:
+    """Retrieves a value at a flat or dot-separated field path without removing it."""
+    if "." not in field_path:
+        return (field_path in payload, payload.get(field_path))
+    cur: Any = payload
+    for part in field_path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return False, None
+        cur = cur[part]
+    return True, cur
+
+
+def _pop_nested_field(payload: Dict[str, Any], field_path: str) -> Tuple[bool, Any]:
+    """Removes and returns a value at a flat or dot-separated path, pruning empty dicts."""
+    if "." not in field_path:
+        if field_path in payload:
+            return True, payload.pop(field_path)
+        return False, None
+
+    parts = field_path.split(".")
+    parents: List[Tuple[Dict[str, Any], str]] = []
+    cur: Any = payload
+    for part in parts[:-1]:
+        if not isinstance(cur, dict) or part not in cur:
+            return False, None
+        parents.append((cur, part))
+        cur = cur[part]
+
+    leaf = parts[-1]
+    if not isinstance(cur, dict) or leaf not in cur:
+        return False, None
+
+    val = cur.pop(leaf)
+    # Prune empty intermediate dictionaries created by nested extraction
+    for parent_dict, key in reversed(parents):
+        child = parent_dict.get(key)
+        if isinstance(child, dict) and not child:
+            parent_dict.pop(key, None)
+        else:
+            break
+    return True, val
+
+
+def _set_nested_field(payload: Dict[str, Any], field_path: str, value: Any) -> None:
+    """Sets a value at a flat or dot-separated path, creating intermediate dicts if needed."""
+    if "." not in field_path:
+        payload[field_path] = value
+        return
+    parts = field_path.split(".")
+    cur: Dict[str, Any] = payload
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+
+
 def apply_transformations(
     payload: Dict[str, Any],
     transformations: List[TransformationInstruction],
 ) -> Tuple[Dict[str, Any], List[str]]:
-    """Applies a sequence of safe predefined transformations to a request payload.
+    """Applies a sequence of safe predefined transformations to a payload.
+
+    Supports both flat keys and nested dot-separated field paths (e.g. 'customer.name').
 
     Returns:
         (transformed_payload, applied_messages)
@@ -248,39 +321,41 @@ def apply_transformations(
 
         # Action: Rename field
         if action == TransformationActionType.RENAME_FIELD and instr.from_field and instr.to_field:
-            if instr.from_field in res:
-                val = res.pop(instr.from_field)
-                res[instr.to_field] = val
+            found, val = _pop_nested_field(res, instr.from_field)
+            if found:
+                _set_nested_field(res, instr.to_field, val)
                 applied_logs.append(f"Renamed '{instr.from_field}' -> '{instr.to_field}'")
 
         # Action: Map field (without deleting original if needed, or copy)
         elif action == TransformationActionType.MAP_FIELD and instr.from_field and instr.to_field:
-            if instr.from_field in res:
-                res[instr.to_field] = res[instr.from_field]
+            found, val = _get_nested_field(res, instr.from_field)
+            if found:
+                _set_nested_field(res, instr.to_field, copy.deepcopy(val))
                 applied_logs.append(f"Mapped '{instr.from_field}' to '{instr.to_field}'")
 
         # Action: Convert data type
         elif action == TransformationActionType.CONVERT_TYPE and instr.from_field and instr.target_type:
             target_key = instr.to_field or instr.from_field
-            if target_key in res:
-                val = res[target_key]
+            found, val = _get_nested_field(res, target_key)
+            if found:
                 converted = convert_primitive_type(val, instr.target_type)
-                res[target_key] = converted
+                _set_nested_field(res, target_key, converted)
                 applied_logs.append(f"Converted '{target_key}' to {instr.target_type} ({val!r} -> {converted!r})")
 
         # Action: Split string into multiple fields
         elif action == TransformationActionType.SPLIT_STRING and instr.from_field and instr.to_fields:
-            if instr.from_field in res and isinstance(res[instr.from_field], str):
-                orig_str = res.pop(instr.from_field)
+            found, raw_val = _get_nested_field(res, instr.from_field)
+            if found and isinstance(raw_val, str):
+                _, orig_str = _pop_nested_field(res, instr.from_field)
                 delim = instr.delimiter or " "
                 parts = orig_str.split(delim)
 
                 if len(instr.to_fields) == 2:
-                    res[instr.to_fields[0]] = parts[0] if len(parts) > 0 else ""
-                    res[instr.to_fields[1]] = delim.join(parts[1:]) if len(parts) > 1 else ""
+                    _set_nested_field(res, instr.to_fields[0], parts[0] if len(parts) > 0 else "")
+                    _set_nested_field(res, instr.to_fields[1], delim.join(parts[1:]) if len(parts) > 1 else "")
                 else:
                     for i, target_field in enumerate(instr.to_fields):
-                        res[target_field] = parts[i] if i < len(parts) else ""
+                        _set_nested_field(res, target_field, parts[i] if i < len(parts) else "")
 
                 applied_logs.append(
                     f"Split '{instr.from_field}' ('{orig_str}') into {instr.to_fields}"
@@ -290,11 +365,12 @@ def apply_transformations(
         elif action == TransformationActionType.COMBINE_FIELDS and instr.from_fields and instr.to_field:
             values_to_join = []
             for f in instr.from_fields:
-                if f in res:
-                    values_to_join.append(str(res.pop(f)))
+                found, val = _pop_nested_field(res, f)
+                if found:
+                    values_to_join.append(str(val))
             if values_to_join:
                 sep = instr.delimiter or " "
-                res[instr.to_field] = sep.join(values_to_join)
+                _set_nested_field(res, instr.to_field, sep.join(values_to_join))
                 applied_logs.append(
                     f"Combined {instr.from_fields} into '{instr.to_field}'"
                 )
@@ -309,8 +385,8 @@ def apply_transformations(
                 )
                 continue
 
-            if instr.to_field not in res and instr.default_value is not None:
-                res[instr.to_field] = instr.default_value
+            if not _has_nested_field(res, instr.to_field) and instr.default_value is not None:
+                _set_nested_field(res, instr.to_field, instr.default_value)
                 applied_logs.append(f"Set default for '{instr.to_field}': {instr.default_value!r}")
 
     return res, applied_logs
@@ -507,15 +583,20 @@ V2 RELEVANT SCHEMA:
 
 CRITICAL INSTRUCTIONS:
 1. Explain the technical root-cause and client impact of each change.
-2. Identify likely rename relationships between removed and newly added fields (e.g., 'full_name' split into 'first_name' and 'last_name', or 'name' renamed to 'full_name'). Mark uncertain matches explicitly as 'suspected renames', not confirmed facts.
-3. Suggest concrete fixes using simple transformations:
+2. Identify likely rename or restructuring relationships between removed and newly added fields (including nested fields using dot notation such as 'customer.name' <-> 'customer_name', or splits such as 'full_name' -> 'first_name' + 'last_name'). Mark uncertain matches explicitly as 'suspected renames', not confirmed facts.
+3. Directional rule for 'from_field' and 'to_field':
+   - For REQUEST changes (adapting legacy v1 client requests into v2 format): 'from_field' MUST be the v1 field name and 'to_field' MUST be the v2 field name.
+   - For RESPONSE changes (adapting modern v2 server responses back into legacy v1 client format): 'from_field' MUST be the v2 field name and 'to_field' MUST be the v1 field name.
+4. Suggest concrete fixes using ONLY these transformation_action values:
    - 'rename_field'
+   - 'map_field'
    - 'split_string'
    - 'combine_fields'
    - 'convert_type'
    - 'set_default' (ONLY for static parameters such as tenant_id or flags; NEVER invent personal user information like address, phone, or identity).
-4. If personal information is missing or the change cannot be resolved automatically, set can_automate=false, explain why, and document missing_information.
-5. Return a structured JSON response matching the requested schema.
+5. When a removed field and an added field are paired as a rename, put the transformation on the REMOVED field change and set transformation_action=null on the paired ADDED change to avoid duplicate rules.
+6. If personal information is missing or the change cannot be resolved automatically, set can_automate=false, explain why, and document missing_information.
+7. Return a structured JSON response matching the requested schema.
 """
 
         response = client.models.generate_content(
@@ -529,13 +610,345 @@ CRITICAL INSTRUCTIONS:
 
         parsed_json = json.loads(response.text)
         batch = GeminiBatchOutput.model_validate(parsed_json)
-        return {item.change_id: item for item in batch.analysis_items}, f"Google Gemini ({model_name})"
+        ai_map = {item.change_id: item for item in batch.analysis_items}
+        # Fill any gaps or sanitize response directions using deterministic safety checks
+        fallback = generate_heuristic_reasoning(changes, v1_schema_info, v2_schema_info)
+        for chg in changes:
+            item = ai_map.get(chg.id)
+            if item is None and chg.id in fallback:
+                ai_map[chg.id] = fallback[chg.id]
+            elif item is not None and item.transformation_action == "rename_field":
+                is_resp = "response" in chg.location.lower() or chg.change_type.startswith("RESPONSE_")
+                if is_resp and isinstance(chg.v1_value, str) and item.from_field == chg.v1_value and item.to_field:
+                    # Normalize response direction to V2 -> V1 if LLM returned V1 -> V2
+                    item.from_field, item.to_field = item.to_field, item.from_field
+        return ai_map, f"Google Gemini ({model_name})"
 
     except Exception as exc:
         # Graceful fallback on API error or network failure
         print(f"[APIBridge AI] Gemini reasoning error: {exc}. Falling back to deterministic reasoner.")
         fallback = generate_heuristic_reasoning(changes, v1_schema_info, v2_schema_info)
         return fallback, f"deterministic_heuristic (Fallback due to: {type(exc).__name__})"
+
+
+_SYNONYM_GROUPS = [
+    {"total", "amount", "sum", "price", "cost", "value"},
+    {"status", "state", "stage"},
+    {"id", "identifier", "key", "code"},
+    {"name", "title", "label"},
+    {"qty", "quantity", "count"},
+    {"desc", "description", "summary"},
+]
+
+
+def _tokenize_field_name(field_name: str) -> List[str]:
+    """Splits camelCase, snake_case, and dotted paths into lowercase tokens."""
+    parts = re.split(r"[._/\-]+", field_name)
+    tokens: List[str] = []
+    for part in parts:
+        sub = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", part)
+        tokens.extend(t.lower() for t in sub.split("_") if t)
+    return tokens
+
+
+def _extract_field_meta(change: ChangeDetail, schema_info: Dict[str, Any], is_v1: bool) -> Dict[str, Any]:
+    """Extracts field type/enum metadata attached on ChangeDetail or schema_info."""
+    meta: Dict[str, Any] = {}
+    if isinstance(schema_info, dict):
+        direction_key = "_paired_v1_fields" if is_v1 else "_paired_v2_fields"
+        field_name = change.v1_value if is_v1 else change.v2_value
+        if isinstance(field_name, str) and direction_key in schema_info:
+            meta = schema_info[direction_key].get(field_name, {}) or {}
+    return meta
+
+
+def _score_field_similarity(
+    f1: str,
+    meta1: Dict[str, Any],
+    f2: str,
+    meta2: Dict[str, Any],
+) -> float:
+    """Computes a domain-agnostic similarity score between two schema fields."""
+    t1 = _tokenize_field_name(f1)
+    t2 = _tokenize_field_name(f2)
+    set1, set2 = set(t1), set(t2)
+
+    type1 = (meta1.get("type") or "").lower()
+    type2 = (meta2.get("type") or "").lower()
+    numeric_types = {"integer", "int", "number", "float"}
+    if type1 and type2 and type1 != type2:
+        if not (type1 in numeric_types and type2 in numeric_types):
+            return 0.0
+
+    score = 0.0
+    # 1. Exact flattened token match (e.g. 'customer_name' vs 'customer.name')
+    if t1 and t1 == t2:
+        score += 10.0
+    elif set1 and set1 == set2:
+        score += 8.0
+
+    # 2. Shared enum values (strong semantic match for status/category fields)
+    enum1 = set(str(x).lower() for x in (meta1.get("enum") or []))
+    enum2 = set(str(x).lower() for x in (meta2.get("enum") or []))
+    if enum1 and enum2:
+        jaccard = len(enum1 & enum2) / len(enum1 | enum2)
+        if jaccard > 0:
+            score += 6.0 * jaccard
+
+    # 3. Shared tokens or leaf suffix (e.g. 'order_id' vs 'id', 'order_status' vs 'status')
+    overlap = set1 & set2
+    if overlap:
+        score += 3.0 * (len(overlap) / max(len(set1), len(set2)))
+        if t1 and t2 and t1[-1] == t2[-1]:
+            score += 2.0
+
+    # 4. General synonym groups (e.g. 'total' <-> 'amount')
+    for group in _SYNONYM_GROUPS:
+        if (set1 & group) and (set2 & group):
+            score += 3.5
+            break
+
+    # Minor bonus for identical explicit primitive types
+    if type1 and type1 == type2 and score > 0:
+        score += 0.5
+
+    return score
+
+
+def _match_renamed_field_pairs(
+    removed_changes: List[ChangeDetail],
+    added_changes: List[ChangeDetail],
+    v1_schema_info: Dict[str, Any],
+    v2_schema_info: Dict[str, Any],
+) -> Dict[str, Tuple[str, float]]:
+    """Performs greedy 1-to-1 bipartite matching between removed and added fields."""
+    candidates: List[Tuple[float, str, str]] = []
+    for rem in removed_changes:
+        if not isinstance(rem.v1_value, str):
+            continue
+        meta1 = _extract_field_meta(rem, v1_schema_info, is_v1=True)
+        for add in added_changes:
+            if not isinstance(add.v2_value, str):
+                continue
+            meta2 = _extract_field_meta(add, v2_schema_info, is_v1=False)
+            score = _score_field_similarity(rem.v1_value, meta1, add.v2_value, meta2)
+            if score >= 2.5:
+                candidates.append((score, rem.id, add.v2_value))
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    matched_rem: Dict[str, Tuple[str, float]] = {}
+    used_added: set = set()
+    for score, rem_id, added_field in candidates:
+        if rem_id in matched_rem or added_field in used_added:
+            continue
+        matched_rem[rem_id] = (added_field, score)
+        used_added.add(added_field)
+    return matched_rem
+
+
+def _normalize_versioned_path(path: str) -> str:
+    """Strips explicit API version segments (e.g. /v1, /v2) for route pairing."""
+    normalized = re.sub(r"/v\d+(?:\.\d+)?(?=/|$)", "", path.strip())
+    return normalized or "/"
+
+
+def _flatten_schema_fields(
+    schema: Dict[str, Any],
+    prefix: str = "",
+) -> Tuple[Dict[str, Dict[str, Any]], set]:
+    """Flattens object schemas into dot-separated field maps (e.g. 'customer.name')."""
+    fields: Dict[str, Dict[str, Any]] = {}
+    required_fields: set = set()
+    if not isinstance(schema, dict):
+        return fields, required_fields
+
+    # Unwrap top-level array item schema (e.g., GET /orders returning List[Order])
+    if schema.get("type") == "array" and isinstance(schema.get("items"), dict):
+        return _flatten_schema_fields(schema["items"], prefix=prefix)
+
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return fields, required_fields
+
+    req_list = set(schema.get("required") or [])
+    for prop_name, prop_schema in props.items():
+        if not isinstance(prop_schema, dict):
+            continue
+        full_name = f"{prefix}.{prop_name}" if prefix else prop_name
+        prop_type = prop_schema.get("type")
+        nested_props = prop_schema.get("properties")
+        if (prop_type == "object" or isinstance(nested_props, dict)) and isinstance(nested_props, dict):
+            sub_fields, sub_req = _flatten_schema_fields(prop_schema, prefix=full_name)
+            fields.update(sub_fields)
+            if prop_name in req_list:
+                required_fields.update(sub_req if sub_req else sub_fields.keys())
+        else:
+            fields[full_name] = {
+                "type": prop_type or "string",
+                "enum": prop_schema.get("enum"),
+                "required": prop_name in req_list,
+            }
+            if prop_name in req_list:
+                required_fields.add(full_name)
+    return fields, required_fields
+
+
+def _extract_paired_route_changes(
+    doc1: Dict[str, Any],
+    doc2: Dict[str, Any],
+    existing_changes: List[ChangeDetail],
+) -> Tuple[List[ChangeDetail], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """Detects version-migrated endpoint pairs (e.g. /api/v1/orders <-> /api/v2/orders)
+    and synthesizes field-level ChangeDetail entries for their request & response schemas.
+    """
+    removed_paths = [c.path for c in existing_changes if c.change_type == "PATH_REMOVED" and c.path]
+    added_paths = [c.path for c in existing_changes if c.change_type == "PATH_ADDED" and c.path]
+
+    if not removed_paths or not added_paths:
+        return [], {}, {}
+
+    added_by_norm: Dict[str, str] = {}
+    for p2 in added_paths:
+        added_by_norm[_normalize_versioned_path(p2)] = p2
+
+    paths_v1 = doc1.get("paths", {}) or {}
+    paths_v2 = doc2.get("paths", {}) or {}
+    http_methods = ("get", "post", "put", "patch", "delete")
+
+    synthetic_changes: List[ChangeDetail] = []
+    v1_field_meta: Dict[str, Dict[str, Any]] = {}
+    v2_field_meta: Dict[str, Dict[str, Any]] = {}
+    seen_field_events = set()
+    counter = len(existing_changes)
+
+    def next_chg_id() -> str:
+        nonlocal counter
+        counter += 1
+        return f"CHG-{counter:04d}"
+
+    for p1 in removed_paths:
+        norm = _normalize_versioned_path(p1)
+        p2 = added_by_norm.get(norm)
+        if not p2 or p1 == p2:
+            continue
+
+        op_map_1 = paths_v1.get(p1, {}) or {}
+        op_map_2 = paths_v2.get(p2, {}) or {}
+
+        for m in http_methods:
+            op1 = op_map_1.get(m)
+            op2 = op_map_2.get(m)
+            if not isinstance(op1, dict) or not isinstance(op2, dict):
+                continue
+
+            # 1. Compare Request Body schemas
+            req1 = ((op1.get("requestBody") or {}).get("content") or {}).get("application/json", {}).get("schema")
+            req2 = ((op2.get("requestBody") or {}).get("content") or {}).get("application/json", {}).get("schema")
+            if isinstance(req1, dict) and isinstance(req2, dict):
+                f1_map, req1_set = _flatten_schema_fields(req1)
+                f2_map, req2_set = _flatten_schema_fields(req2)
+                v1_field_meta.update(f1_map)
+                v2_field_meta.update(f2_map)
+
+                for fname in sorted(f1_map.keys() - f2_map.keys()):
+                    ev = ("req_rem", fname)
+                    if ev in seen_field_events:
+                        continue
+                    seen_field_events.add(ev)
+                    synthetic_changes.append(
+                        ChangeDetail(
+                            id=next_chg_id(),
+                            category=ChangeCategory.BREAKING,
+                            change_type="REQUEST_BODY_FIELD_REMOVED",
+                            path=p2,
+                            method=m.upper(),
+                            location=f"{m.upper()} {p1}->{p2}.requestBody.schema.properties.{fname}",
+                            description=f"Request field '{fname}' from '{p1}' is absent in '{p2}'.",
+                            breaking_reason=f"Legacy clients sending '{fname}' will fail or lose data against '{p2}'.",
+                            v1_value=fname,
+                            v2_value=None,
+                        )
+                    )
+
+                for fname in sorted(f2_map.keys() - f1_map.keys()):
+                    is_req_field = fname in req2_set or f2_map[fname].get("required", False)
+                    ctype = "REQUEST_BODY_FIELD_REQUIRED_ADDED" if is_req_field else "REQUEST_BODY_FIELD_OPTIONAL_ADDED"
+                    ev = ("req_add", fname)
+                    if ev in seen_field_events:
+                        continue
+                    seen_field_events.add(ev)
+                    synthetic_changes.append(
+                        ChangeDetail(
+                            id=next_chg_id(),
+                            category=ChangeCategory.BREAKING if is_req_field else ChangeCategory.NON_BREAKING,
+                            change_type=ctype,
+                            path=p2,
+                            method=m.upper(),
+                            location=f"{m.upper()} {p1}->{p2}.requestBody.schema.properties.{fname}",
+                            description=f"Request field '{fname}' was added in '{p2}'.",
+                            breaking_reason=(
+                                f"Legacy clients built for '{p1}' do not send newly required '{fname}'."
+                                if is_req_field
+                                else None
+                            ),
+                            v1_value=None,
+                            v2_value=fname,
+                        )
+                    )
+
+            # 2. Compare Success Response schemas (200 / 201)
+            for code in ("200", "201"):
+                resp1 = (((op1.get("responses") or {}).get(code) or {}).get("content") or {}).get("application/json", {}).get("schema")
+                resp2 = (((op2.get("responses") or {}).get(code) or {}).get("content") or {}).get("application/json", {}).get("schema")
+                if not (isinstance(resp1, dict) and isinstance(resp2, dict)):
+                    continue
+
+                r1_map, _ = _flatten_schema_fields(resp1)
+                r2_map, _ = _flatten_schema_fields(resp2)
+                v1_field_meta.update(r1_map)
+                v2_field_meta.update(r2_map)
+
+                for fname in sorted(r1_map.keys() - r2_map.keys()):
+                    ev = ("resp_rem", fname)
+                    if ev in seen_field_events:
+                        continue
+                    seen_field_events.add(ev)
+                    synthetic_changes.append(
+                        ChangeDetail(
+                            id=next_chg_id(),
+                            category=ChangeCategory.BREAKING,
+                            change_type="RESPONSE_FIELD_REMOVED",
+                            path=p2,
+                            method=m.upper(),
+                            location=f"{m.upper()} {p1}->{p2}.responses['{code}'].schema.properties.{fname}",
+                            description=f"Response field '{fname}' from '{p1}' is missing in '{p2}'.",
+                            breaking_reason=f"Legacy clients expecting '{fname}' from '{p1}' will fail when reading '{p2}' responses.",
+                            v1_value=fname,
+                            v2_value=None,
+                        )
+                    )
+
+                for fname in sorted(r2_map.keys() - r1_map.keys()):
+                    ev = ("resp_add", fname)
+                    if ev in seen_field_events:
+                        continue
+                    seen_field_events.add(ev)
+                    synthetic_changes.append(
+                        ChangeDetail(
+                            id=next_chg_id(),
+                            category=ChangeCategory.NON_BREAKING,
+                            change_type="RESPONSE_FIELD_ADDED",
+                            path=p2,
+                            method=m.upper(),
+                            location=f"{m.upper()} {p1}->{p2}.responses['{code}'].schema.properties.{fname}",
+                            description=f"Response field '{fname}' was added in '{p2}'.",
+                            breaking_reason=None,
+                            v1_value=None,
+                            v2_value=fname,
+                        )
+                    )
+
+    return synthetic_changes, v1_field_meta, v2_field_meta
 
 
 def generate_heuristic_reasoning(
@@ -552,11 +965,28 @@ def generate_heuristic_reasoning(
     # Extract removed and added request fields to identify suspected renames/splits
     removed_req_fields = set()
     added_req_fields = set()
+    req_removed_changes: List[ChangeDetail] = []
+    req_added_changes: List[ChangeDetail] = []
+    resp_removed_changes: List[ChangeDetail] = []
+    resp_added_changes: List[ChangeDetail] = []
+
     for c in changes:
         if c.change_type == "REQUEST_BODY_FIELD_REMOVED" and isinstance(c.v1_value, str):
             removed_req_fields.add(c.v1_value)
+            req_removed_changes.append(c)
         elif c.change_type in ("REQUEST_BODY_FIELD_REQUIRED_ADDED", "REQUEST_BODY_FIELD_OPTIONAL_ADDED") and isinstance(c.v2_value, str):
             added_req_fields.add(c.v2_value)
+            req_added_changes.append(c)
+        elif c.change_type == "RESPONSE_FIELD_REMOVED" and isinstance(c.v1_value, str):
+            resp_removed_changes.append(c)
+        elif c.change_type == "RESPONSE_FIELD_ADDED" and isinstance(c.v2_value, str):
+            resp_added_changes.append(c)
+
+    # Precompute general 1-to-1 field rename candidates for request & response directions
+    req_rename_matches = _match_renamed_field_pairs(req_removed_changes, req_added_changes, v1_schema_info, v2_schema_info)
+    resp_rename_matches = _match_renamed_field_pairs(resp_removed_changes, resp_added_changes, v1_schema_info, v2_schema_info)
+    paired_req_added_fields = {pair[0] for pair in req_rename_matches.values()}
+    paired_resp_added_fields = {pair[0] for pair in resp_rename_matches.values()}
 
     for c in changes:
         cid = c.id
@@ -603,6 +1033,60 @@ def generate_heuristic_reasoning(
                 transformation_action="rename_field",
                 from_field=str(c.v1_value),
                 to_field="full_name",
+            )
+
+        # Scenario: General schema-matched request field rename/restructuring (V1 -> V2)
+        elif ctype == "REQUEST_BODY_FIELD_REMOVED" and cid in req_rename_matches:
+            target_v2_field, _score = req_rename_matches[cid]
+            results[cid] = GeminiChangeAnalysis(
+                change_id=cid,
+                explanation=f"Request property '{c.v1_value}' was removed/restructured in v2.",
+                impact=f"Target v2 contract expects '{target_v2_field}' instead of '{c.v1_value}'.",
+                suspected_rename=f"Suspected rename/restructure: v1 '{c.v1_value}' -> v2 '{target_v2_field}'.",
+                suggested_fix=f"Rename request field '{c.v1_value}' to '{target_v2_field}'.",
+                can_automate=True,
+                transformation_action="rename_field",
+                from_field=str(c.v1_value),
+                to_field=target_v2_field,
+            )
+
+        # Paired newly required request field already satisfied by rename rule
+        elif ctype in ("REQUEST_BODY_FIELD_REQUIRED_ADDED", "REQUEST_BODY_FIELD_OPTIONAL_ADDED") and c.v2_value in paired_req_added_fields:
+            matched_v1 = next((rc.v1_value for rc in req_removed_changes if rc.id in req_rename_matches and req_rename_matches[rc.id][0] == c.v2_value), None)
+            results[cid] = GeminiChangeAnalysis(
+                change_id=cid,
+                explanation=f"Request field '{c.v2_value}' was added in v2.",
+                impact=f"Satisfied automatically by mapping legacy field '{matched_v1}' -> '{c.v2_value}'.",
+                suspected_rename=f"Suspected rename target paired with v1 '{matched_v1}'." if matched_v1 else None,
+                suggested_fix=f"Populated by renaming '{matched_v1}' to '{c.v2_value}'.",
+                can_automate=True,
+            )
+
+        # Scenario: General schema-matched response field rename/restructuring (V2 -> V1)
+        elif ctype == "RESPONSE_FIELD_REMOVED" and cid in resp_rename_matches:
+            source_v2_field, _score = resp_rename_matches[cid]
+            results[cid] = GeminiChangeAnalysis(
+                change_id=cid,
+                explanation=f"Legacy response field '{c.v1_value}' was replaced by '{source_v2_field}' in v2.",
+                impact=f"Legacy clients reading '{c.v1_value}' will receive null/missing field errors unless '{source_v2_field}' is adapted back.",
+                suspected_rename=f"Suspected rename/restructure: v2 '{source_v2_field}' -> legacy v1 '{c.v1_value}'.",
+                suggested_fix=f"Map response field '{source_v2_field}' back to legacy '{c.v1_value}'.",
+                can_automate=True,
+                transformation_action="rename_field",
+                from_field=source_v2_field,
+                to_field=str(c.v1_value),
+            )
+
+        # Paired response field addition already mapped back to legacy name
+        elif ctype == "RESPONSE_FIELD_ADDED" and c.v2_value in paired_resp_added_fields:
+            matched_v1 = next((rc.v1_value for rc in resp_removed_changes if rc.id in resp_rename_matches and resp_rename_matches[rc.id][0] == c.v2_value), None)
+            results[cid] = GeminiChangeAnalysis(
+                change_id=cid,
+                explanation=f"Response field '{c.v2_value}' was introduced in v2.",
+                impact="Compatible addition; also serves as source for legacy compatibility mapping.",
+                suspected_rename=f"Suspected rename source for legacy v1 '{matched_v1}'." if matched_v1 else None,
+                suggested_fix=f"Mapped back to '{matched_v1}' for legacy v1 consumers.",
+                can_automate=True,
             )
 
         # Scenario: Type migration (e.g. id integer -> string, or age integer -> string)
@@ -682,7 +1166,7 @@ def analyze_and_generate_fixes(
     transformation execution, and payload schema validation.
     """
     items: List[CompatibilityItem] = []
-    accumulated_transformations: List[TransformationInstruction] = []
+    request_transformations: List[TransformationInstruction] = []
 
     # Parse specs to extract target schemas for validation
     from diff_engine import OpenAPIDiffEngine
@@ -691,10 +1175,19 @@ def analyze_and_generate_fixes(
     doc2 = engine.resolve_references(engine.parse_and_validate(v2_spec_raw, "Spec v2"))
 
     # Extract target request body schema from v2 for validation
+    v2_paths = doc2.get("paths", {}) or {}
     target_p = target_path or "/users"
     target_m = (target_method or "post").lower()
+    if target_p not in v2_paths:
+        # Fallback to first path supporting the requested method with a JSON requestBody
+        for candidate_p, candidate_ops in v2_paths.items():
+            if isinstance(candidate_ops, dict) and isinstance(candidate_ops.get(target_m), dict):
+                if "requestBody" in candidate_ops[target_m]:
+                    target_p = candidate_p
+                    break
+
     v2_target_schema = (
-        doc2.get("paths", {})
+        v2_paths
         .get(target_p, {})
         .get(target_m, {})
         .get("requestBody", {})
@@ -703,14 +1196,24 @@ def analyze_and_generate_fixes(
         .get("schema", {})
     ) or {}
 
-    v1_schema_info = doc1.get("components", {}).get("schemas", {})
-    v2_schema_info = doc2.get("components", {}).get("schemas", {})
+    v1_schema_info = dict(doc1.get("components", {}).get("schemas", {}) or {})
+    v2_schema_info = dict(doc2.get("components", {}).get("schemas", {}) or {})
+
+    # Enrich version-migrated endpoint pairs (e.g., /api/v1/orders -> /api/v2/orders)
+    paired_changes, paired_v1_fields, paired_v2_fields = _extract_paired_route_changes(
+        doc1, doc2, diff_summary.changes
+    )
+    all_changes = list(diff_summary.changes) + paired_changes
+    if paired_v1_fields:
+        v1_schema_info["_paired_v1_fields"] = paired_v1_fields
+    if paired_v2_fields:
+        v2_schema_info["_paired_v2_fields"] = paired_v2_fields
 
     # 1. Run Gemini / Heuristic Reasoner on all changes
-    ai_analyses, ai_provider = reason_with_gemini(diff_summary.changes, v1_schema_info, v2_schema_info)
+    ai_analyses, ai_provider = reason_with_gemini(all_changes, v1_schema_info, v2_schema_info)
 
     # 2. Build Compatibility Items
-    for change in diff_summary.changes:
+    for change in all_changes:
         status, reason, can_auto, missing_info = evaluate_change_compatibility(change)
         loc = change.location.lower()
         is_req = "request" in loc or "parameters" in loc or change.change_type.startswith("PARAM_") or change.change_type.startswith("REQUEST_")
@@ -724,6 +1227,7 @@ def analyze_and_generate_fixes(
 
         transformations_for_change: List[TransformationInstruction] = []
         fix_status = FixStatus.NONE
+        ai_automated = bool(ai_item and ai_item.can_automate and ai_item.transformation_action)
 
         if ai_item and ai_item.transformation_action:
             act_type = TransformationActionType(ai_item.transformation_action)
@@ -739,10 +1243,13 @@ def analyze_and_generate_fixes(
                 is_safe=ai_item.can_automate,
             )
             transformations_for_change.append(instr)
-            accumulated_transformations.append(instr)
+            if not is_resp:
+                request_transformations.append(instr)
             fix_status = FixStatus.FIX_GENERATED if ai_item.can_automate else FixStatus.MANUAL_INTERVENTION_REQUIRED
-        elif status == CompatibilityStatus.POTENTIALLY_BREAKING and not can_auto:
+        elif status == CompatibilityStatus.POTENTIALLY_BREAKING and not can_auto and not (ai_item and ai_item.can_automate):
             fix_status = FixStatus.MANUAL_INTERVENTION_REQUIRED
+
+        effective_can_auto = (can_auto and (ai_item.can_automate if ai_item else True)) or ai_automated
 
         items.append(
             CompatibilityItem(
@@ -755,8 +1262,8 @@ def analyze_and_generate_fixes(
                 is_response=is_resp,
                 compatibility_status=status,
                 compatibility_reason=reason,
-                can_automate_fix=can_auto and (ai_item.can_automate if ai_item else True),
-                missing_information=missing_info or (ai_item.missing_information if ai_item else None),
+                can_automate_fix=effective_can_auto,
+                missing_information=None if effective_can_auto else (missing_info or (ai_item.missing_information if ai_item else None)),
                 gemini_explanation=gemini_exp,
                 gemini_impact=gemini_impact,
                 suspected_rename=suspected_rename,
@@ -779,15 +1286,15 @@ def analyze_and_generate_fixes(
     transformed_payload = None
     validation_report = None
 
-    if effective_sample is not None and accumulated_transformations:
-        transformed_payload, _ = apply_transformations(effective_sample, accumulated_transformations)
+    if effective_sample is not None and request_transformations:
+        transformed_payload, _ = apply_transformations(effective_sample, request_transformations)
         if v2_target_schema:
             validation_report = validate_payload_against_schema(transformed_payload, v2_target_schema)
 
             # Update item statuses to FIX_VALIDATED if validation passed
             if validation_report.is_valid:
                 for itm in items:
-                    if itm.fix_status == FixStatus.FIX_GENERATED:
+                    if itm.fix_status == FixStatus.FIX_GENERATED and not itm.is_response:
                         itm.fix_status = FixStatus.FIX_VALIDATED
 
     # 4. Compute Counts & Summary
