@@ -1,28 +1,71 @@
 import { useState, useEffect } from 'react'
 import './App.css'
 
+const NAV_ITEMS = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'compare', label: 'Compare APIs' },
+  { id: 'changes', label: 'Breaking Changes' },
+  { id: 'fixes', label: 'Fix Suggestions' },
+  { id: 'adapter', label: 'WASM Adapter' },
+  { id: 'execute', label: 'Execution & Verification' },
+]
+
+function formatDef(val) {
+  if (val === undefined || val === null) return '— (not defined)'
+  if (typeof val === 'string') return val
+  try {
+    return JSON.stringify(val, null, 2)
+  } catch {
+    return String(val)
+  }
+}
+
+function formatTransformationLogic(t) {
+  if (!t) return '—'
+  if (t.action === 'split_string' && t.from_field && t.to_fields) {
+    return `split_string("${t.from_field}") → [${t.to_fields.join(', ')}]`
+  }
+  if (t.action === 'combine_fields' && t.from_fields && t.to_field) {
+    return `combine_fields([${t.from_fields.join(', ')}]) → "${t.to_field}"`
+  }
+  if ((t.action === 'rename_field' || t.action === 'map_field') && t.from_field && t.to_field) {
+    return `${t.action}("${t.from_field}" → "${t.to_field}")`
+  }
+  if (t.action === 'convert_type' && t.from_field) {
+    return `convert_type("${t.from_field}" as ${t.target_type || 'string'})`
+  }
+  if (t.action === 'set_default' && t.to_field) {
+    return `set_default("${t.to_field}" = ${JSON.stringify(t.default_value)})`
+  }
+  return t.description || t.action
+}
+
 function App() {
+  const [activeNav, setActiveNav] = useState('overview')
+
   // Backend health state
-  const [healthData, setHealthData] = useState(null)
-  const [rootData, setRootData] = useState(null)
-  const [latency, setLatency] = useState(null)
   const [backendStatus, setBackendStatus] = useState('connecting') // 'connected' | 'connecting' | 'error'
+  const [latency, setLatency] = useState(null)
   const [lastChecked, setLastChecked] = useState(null)
   const [loadingHealth, setLoadingHealth] = useState(false)
 
-  // Diff Studio state
+  // Step 1: OpenAPI Specifications (paste / upload / samples / optional live URLs)
   const [specV1, setSpecV1] = useState('')
   const [specV2, setSpecV2] = useState('')
+  const [v1Url, setV1Url] = useState('')
+  const [v2Url, setV2Url] = useState('')
+  const [v1Meta, setV1Meta] = useState(null)
+  const [v2Meta, setV2Meta] = useState(null)
+  const [isDiscovering, setIsDiscovering] = useState(false)
+  const [discoveryError, setDiscoveryError] = useState(null)
+
+  // Step 2 & 3: Structural Diff / Breaking Changes
   const [isDiffLoading, setIsDiffLoading] = useState(false)
   const [diffResult, setDiffResult] = useState(null)
   const [diffError, setDiffError] = useState(null)
   const [changeFilter, setChangeFilter] = useState('all') // 'all' | 'breaking' | 'non_breaking'
 
-  // AI Compatibility & Fixes state
-  const [isFixLoading, setIsFixLoading] = useState(false)
-  const [fixResult, setFixResult] = useState(null)
-  const [fixError, setFixError] = useState(null)
-  const [activeStudioTab, setActiveStudioTab] = useState('fixes') // 'fixes' | 'diff'
+  // Step 4: Fix Suggestions & Compatibility Reasoning
   const [samplePayloadText, setSamplePayloadText] = useState(
     JSON.stringify(
       {
@@ -31,51 +74,56 @@ function App() {
         age: 28,
       },
       null,
-      2
-    )
+      2,
+    ),
   )
+  const [isFixLoading, setIsFixLoading] = useState(false)
+  const [fixResult, setFixResult] = useState(null)
+  const [fixError, setFixError] = useState(null)
 
-  // Milestone 4: Rust & WebAssembly Adapter state
+  // Step 5: Rust & WASM Adapter Generation / Compilation
+  const [adapterDirection, setAdapterDirection] = useState('auto') // 'auto' | 'request' | 'response'
   const [adapterSpec, setAdapterSpec] = useState(null)
   const [rustSource, setRustSource] = useState('')
   const [compileResult, setCompileResult] = useState(null)
   const [isAdapterLoading, setIsAdapterLoading] = useState(false)
   const [adapterError, setAdapterError] = useState(null)
+  const [copiedRust, setCopiedRust] = useState(false)
+
+  // Step 6, 7 & 8: WASM Execution & Contract Verification
   const [wasmInputPayload, setWasmInputPayload] = useState(
     JSON.stringify(
       {
-        full_name: 'Jane Doe',
-        email: 'jane.doe@example.com',
-        age: 28,
+        full_name: 'Alan Turing',
+        email: 'alan@example.com',
+        age: 41,
       },
       null,
-      2
-    )
+      2,
+    ),
   )
-  const [wasmOutputPayload, setWasmOutputPayload] = useState(null)
-  const [wasmExecTime, setWasmExecTime] = useState(null)
-  const [isWasmExecuting, setIsWasmExecuting] = useState(false)
-  const [wasmExecError, setWasmExecError] = useState(null)
-  const [copiedRust, setCopiedRust] = useState(false)
-
-  // Stage 5 & Final E2E Demo: Live API Discovery, Comparison, & Contract Verification state
-  const [v1Url, setV1Url] = useState('http://127.0.0.1:8001')
-  const [v2Url, setV2Url] = useState('http://127.0.0.1:8002')
-  const [v1ConnStatus, setV1ConnStatus] = useState('idle') // 'idle' | 'connecting' | 'connected' | 'error'
-  const [v2ConnStatus, setV2ConnStatus] = useState('idle')
-  const [v1Meta, setV1Meta] = useState(null)
-  const [v2Meta, setV2Meta] = useState(null)
-  const [v1ConnError, setV1ConnError] = useState(null)
-  const [v2ConnError, setV2ConnError] = useState(null)
-  const [isDiscovering, setIsDiscovering] = useState(false)
-  const [isLiveComparing, setIsLiveComparing] = useState(false)
-  const [liveCompareError, setLiveCompareError] = useState(null)
-  const [adapterDirection, setAdapterDirection] = useState('auto') // 'auto' | 'response' | 'request'
-  const [v1SampleEndpoint, setV1SampleEndpoint] = useState('/api/v1/orders/101')
-  const [v2SampleEndpoint, setV2SampleEndpoint] = useState('/api/v2/orders/101')
+  const [expectedOutputText, setExpectedOutputText] = useState('')
+  const [verifyPath, setVerifyPath] = useState('/users')
+  const [verifyMethod, setVerifyMethod] = useState('POST')
+  const [execResult, setExecResult] = useState(null)
   const [verifyResult, setVerifyResult] = useState(null)
+  const [isExecuting, setIsExecuting] = useState(false)
   const [isVerifying, setIsVerifying] = useState(false)
-  const [verifyError, setVerifyError] = useState(null)
+  const [execError, setExecError] = useState(null)
+
+  const apiGet = async (path) => {
+    let res
+    try {
+      res = await fetch(`/api${path}`)
+    } catch {
+      res = await fetch(`http://127.0.0.1:8000/api${path}`)
+    }
+    const data = await res.json()
+    if (!res.ok) {
+      throw new Error(data.detail || `Server error: HTTP ${res.status}`)
+    }
+    return data
+  }
 
   const apiPost = async (path, payloadObj) => {
     const body = JSON.stringify(payloadObj)
@@ -93,9 +141,9 @@ function App() {
     return data
   }
 
-  const checkBackend = async () => {
+  const refreshHealth = async () => {
     setLoadingHealth(true)
-    const startTime = performance.now()
+    const start = performance.now()
     try {
       let res
       try {
@@ -103,30 +151,13 @@ function App() {
       } catch {
         res = await fetch('http://127.0.0.1:8000/health')
       }
-
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const healthJson = await res.json()
-      const endTime = performance.now()
-
-      let rootJson = null
-      try {
-        const rootRes = await fetch('/api/')
-        if (rootRes.ok) rootJson = await rootRes.json()
-      } catch {
-        const rootRes = await fetch('http://127.0.0.1:8000/')
-        if (rootRes.ok) rootJson = await rootRes.json()
-      }
-
-      setHealthData(healthJson)
-      setRootData(rootJson)
-      setLatency(Math.round(endTime - startTime))
+      await res.json()
+      setLatency(Math.round(performance.now() - start))
       setBackendStatus('connected')
       setLastChecked(new Date().toLocaleTimeString())
-    } catch (err) {
-      console.error('Backend health check error:', err)
+    } catch {
       setBackendStatus('error')
-      setHealthData(null)
-      setRootData(null)
       setLatency(null)
       setLastChecked(new Date().toLocaleTimeString())
     } finally {
@@ -135,1776 +166,1344 @@ function App() {
   }
 
   useEffect(() => {
-    checkBackend()
-    const interval = setInterval(checkBackend, 15000)
-    return () => clearInterval(interval)
+    let active = true
+    const probeHealth = async () => {
+      const start = performance.now()
+      try {
+        let res
+        try {
+          res = await fetch('/api/health')
+        } catch {
+          res = await fetch('http://127.0.0.1:8000/health')
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        await res.json()
+        if (active) {
+          setLatency(Math.round(performance.now() - start))
+          setBackendStatus('connected')
+          setLastChecked(new Date().toLocaleTimeString())
+        }
+      } catch {
+        if (active) {
+          setBackendStatus('error')
+          setLatency(null)
+          setLastChecked(new Date().toLocaleTimeString())
+        }
+      }
+    }
+    probeHealth()
+    const timer = setInterval(probeHealth, 15000)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
   }, [])
 
-  // Load sample OpenAPI v1 & v2 from backend
-  const loadSampleSpecs = async () => {
-    try {
-      setDiffError(null)
-      setFixError(null)
-      let res
-      try {
-        res = await fetch('/api/samples')
-      } catch {
-        res = await fetch('http://127.0.0.1:8000/api/samples')
-      }
+  const inferTargetEndpoint = () => {
+    const postPath = v2Meta?.paths?.find((p) => (v2Meta?.methods?.[p] || []).includes('POST'))
+    if (postPath) return { path: postPath, method: 'POST' }
+    return { path: verifyPath.trim() || '/users', method: verifyMethod || 'POST' }
+  }
 
-      if (!res.ok) {
-        throw new Error(`Failed to load samples: HTTP ${res.status}`)
-      }
-      const data = await res.json()
+  const handleLoadSampleSpecs = async () => {
+    setDiffError(null)
+    setFixError(null)
+    setDiscoveryError(null)
+    try {
+      const data = await apiGet('/samples')
       setSpecV1(data.v1)
       setSpecV2(data.v2)
-      setSamplePayloadText(
-        JSON.stringify(
-          {
-            full_name: 'Jane Doe',
-            email: 'jane.doe@example.com',
-            age: 28,
-          },
-          null,
-          2
-        )
+      setV1Meta({ title: 'User Management Service API', version: '1.0.0' })
+      setV2Meta({ title: 'User Management Service API', version: '2.0.0' })
+      const starter = JSON.stringify(
+        {
+          full_name: 'Alan Turing',
+          email: 'alan@example.com',
+          age: 41,
+        },
+        null,
+        2,
       )
+      setSamplePayloadText(starter)
+      setWasmInputPayload(starter)
+      setExpectedOutputText('')
+      setVerifyPath('/users')
+      setVerifyMethod('POST')
+      setDiffResult(null)
+      setFixResult(null)
+      setAdapterSpec(null)
+      setCompileResult(null)
+      setRustSource('')
+      setExecResult(null)
+      setVerifyResult(null)
     } catch (err) {
-      console.error('Failed to load sample specifications:', err)
-      setDiffError(err.message)
+      setDiffError(err.message || 'Failed to load sample OpenAPI specifications.')
     }
   }
 
-  // Handle file uploads
   const handleFileUpload = (e, target) => {
     const file = e.target.files?.[0]
     if (!file) return
-
     const reader = new FileReader()
     reader.onload = (event) => {
-      const content = event.target?.result
-      if (typeof content === 'string') {
-        if (target === 'v1') setSpecV1(content)
-        if (target === 'v2') setSpecV2(content)
+      const text = event.target?.result
+      if (typeof text === 'string') {
+        if (target === 'v1') setSpecV1(text)
+        if (target === 'v2') setSpecV2(text)
       }
     }
     reader.readAsText(file)
   }
 
-  // Submit Diff Analysis to backend
-  const handleRunDiff = async () => {
-    if (!specV1.trim() || !specV2.trim()) {
-      setDiffError('Please provide both Specification v1 and Specification v2.')
+  const handleDiscoverLiveSpecs = async () => {
+    if (!v1Url.trim() || !v2Url.trim()) {
+      setDiscoveryError('Enter both V1 and V2 base URLs to fetch live OpenAPI specs.')
       return
     }
-
-    setIsDiffLoading(true)
+    setIsDiscovering(true)
+    setDiscoveryError(null)
     setDiffError(null)
-    setDiffResult(null)
 
     try {
-      let res
-      const body = JSON.stringify({ spec_v1: specV1, spec_v2: specV2 })
-      const headers = { 'Content-Type': 'application/json' }
+      const [v1Res, v2Res] = await Promise.all([
+        apiPost('/discover', { base_url: v1Url.trim() }),
+        apiPost('/discover', { base_url: v2Url.trim() }),
+      ])
+      setV1Meta(v1Res.metadata)
+      setV2Meta(v2Res.metadata)
+      setSpecV1(JSON.stringify(v1Res.spec, null, 2))
+      setSpecV2(JSON.stringify(v2Res.spec, null, 2))
 
-      try {
-        res = await fetch('/api/diff', { method: 'POST', headers, body })
-      } catch {
-        res = await fetch('http://127.0.0.1:8000/api/diff', { method: 'POST', headers, body })
-      }
-
-      const data = await res.json()
-
-      if (!res.ok) {
-        throw new Error(data.detail || `Server error: HTTP ${res.status}`)
-      }
-
-      setDiffResult(data)
+      const liveDiff = await apiPost('/diff/live', {
+        v1_base_url: v1Url.trim(),
+        v2_base_url: v2Url.trim(),
+      })
+      setDiffResult(liveDiff.diff)
+      setFixResult(null)
+      setAdapterSpec(null)
+      setCompileResult(null)
+      setRustSource('')
+      setExecResult(null)
+      setVerifyResult(null)
+      setActiveNav('changes')
     } catch (err) {
-      console.error('Diff computation error:', err)
-      setDiffError(err.message || 'Failed to compare specifications.')
+      setDiscoveryError(err.message || 'Live OpenAPI discovery failed.')
+    } finally {
+      setIsDiscovering(false)
+    }
+  }
+
+  const handleCompareSpecs = async () => {
+    if (!specV1.trim() || !specV2.trim()) {
+      setDiffError('Provide both OpenAPI V1 and V2 specifications (paste, upload, or load samples).')
+      return
+    }
+    setIsDiffLoading(true)
+    setDiffError(null)
+    try {
+      const summary = await apiPost('/diff', { spec_v1: specV1, spec_v2: specV2 })
+      setDiffResult(summary)
+      setChangeFilter('all')
+      setActiveNav('changes')
+    } catch (err) {
+      setDiffError(err.message || 'Structural comparison failed.')
     } finally {
       setIsDiffLoading(false)
     }
   }
 
-  // Run End-to-End AI Compatibility & Fix Generation
-  const handleRunCompatibilityAndFixes = async () => {
+  const handleGenerateFixSuggestions = async () => {
     if (!specV1.trim() || !specV2.trim()) {
-      setDiffError('Please provide both Specification v1 and Specification v2.')
+      setFixError('Provide both OpenAPI V1 and V2 specifications first.')
+      setActiveNav('compare')
       return
+    }
+
+    let parsedSample = null
+    if (samplePayloadText.trim()) {
+      try {
+        parsedSample = JSON.parse(samplePayloadText)
+      } catch {
+        setFixError('Sample payload JSON is invalid. Fix JSON syntax before analyzing.')
+        return
+      }
     }
 
     setIsFixLoading(true)
     setFixError(null)
-    setDiffError(null)
-
-    let parsedSample = null
     try {
-      if (samplePayloadText.trim()) {
-        parsedSample = JSON.parse(samplePayloadText)
+      if (!diffResult) {
+        const diff = await apiPost('/diff', { spec_v1: specV1, spec_v2: specV2 })
+        setDiffResult(diff)
       }
-    } catch {
-      setFixError('Sample Request Payload is not valid JSON. Please verify syntax.')
-      setIsFixLoading(false)
-      return
-    }
-
-    try {
-      const inferredTargetPath =
-        v2Meta?.paths?.find((p) => (v2Meta?.methods?.[p] || []).includes('POST')) || '/users'
-      let res
-      const body = JSON.stringify({
+      const inferred = inferTargetEndpoint()
+      const analysis = await apiPost('/analyze-fixes', {
         spec_v1: specV1,
         spec_v2: specV2,
         sample_request: parsedSample,
-        target_path: inferredTargetPath,
-        target_method: 'POST',
+        target_path: inferred.path,
+        target_method: inferred.method,
       })
-      const headers = { 'Content-Type': 'application/json' }
-
-      try {
-        res = await fetch('/api/analyze-fixes', { method: 'POST', headers, body })
-      } catch {
-        res = await fetch('http://127.0.0.1:8000/api/analyze-fixes', { method: 'POST', headers, body })
-      }
-
-      const data = await res.json()
-      if (!res.ok) {
-        throw new Error(data.detail || `Server error: HTTP ${res.status}`)
-      }
-
-      setFixResult(data)
-      setActiveStudioTab('fixes')
-
-      // Also generate structural diff if not already present
-      if (!diffResult) {
-        handleRunDiff()
-      }
+      setFixResult(analysis)
+      setActiveNav('fixes')
     } catch (err) {
-      console.error('Compatibility & Fix error:', err)
-      setFixError(err.message || 'Failed to analyze compatibility and fixes.')
+      setFixError(err.message || 'Compatibility reasoning failed.')
     } finally {
       setIsFixLoading(false)
     }
   }
 
-  // Stage 5 / Step 2: Connect & Discover V1 and V2 APIs via Backend Discovery Service
-  const handleDiscoverApis = async () => {
-    if (!v1Url.trim() || !v2Url.trim()) {
-      setLiveCompareError('Please enter both Legacy V1 and Modern V2 base URLs.')
-      return
-    }
-
-    setIsDiscovering(true)
-    setLiveCompareError(null)
-    setV1ConnError(null)
-    setV2ConnError(null)
-    setV1ConnStatus('connecting')
-    setV2ConnStatus('connecting')
-
-    const [v1Res, v2Res] = await Promise.allSettled([
-      apiPost('/discover', { base_url: v1Url.trim() }),
-      apiPost('/discover', { base_url: v2Url.trim() }),
-    ])
-
-    if (v1Res.status === 'fulfilled') {
-      setV1ConnStatus('connected')
-      setV1Meta(v1Res.value.metadata)
-      setSpecV1(JSON.stringify(v1Res.value.spec, null, 2))
-      const firstV1ItemPath = v1Res.value.metadata?.paths?.find((p) => p.includes('{'))
-      if (firstV1ItemPath) {
-        setV1SampleEndpoint(firstV1ItemPath.replace(/\{[^}]+\}/g, '101'))
-      }
-    } else {
-      setV1ConnStatus('error')
-      setV1Meta(null)
-      setV1ConnError(v1Res.reason?.message || 'Unable to discover V1 OpenAPI specification.')
-    }
-
-    if (v2Res.status === 'fulfilled') {
-      setV2ConnStatus('connected')
-      setV2Meta(v2Res.value.metadata)
-      setSpecV2(JSON.stringify(v2Res.value.spec, null, 2))
-      const firstV2ItemPath = v2Res.value.metadata?.paths?.find((p) => p.includes('{'))
-      if (firstV2ItemPath) {
-        setV2SampleEndpoint(firstV2ItemPath.replace(/\{[^}]+\}/g, '101'))
-      }
-    } else {
-      setV2ConnStatus('error')
-      setV2Meta(null)
-      setV2ConnError(v2Res.reason?.message || 'Unable to discover V2 OpenAPI specification.')
-    }
-
-    if (v1Res.status === 'fulfilled' && v2Res.status === 'fulfilled') {
-      // Populate a clean starter sample payload if the discovered service uses Orders fields
-      const v1Schemas = JSON.stringify(v1Res.value.spec?.components?.schemas || {})
-      if (v1Schemas.includes('customer_name') && v1Schemas.includes('total')) {
-        setSamplePayloadText(
-          JSON.stringify(
-            {
-              customer_name: 'Kiran Rao',
-              total: 1850,
-              status: 'processing',
-            },
-            null,
-            2
-          )
-        )
-      }
-    }
-
-    setIsDiscovering(false)
+  const resolveEffectiveDirection = (analysisObj, overrideDir = null) => {
+    const chosen = typeof overrideDir === 'string' ? overrideDir : adapterDirection
+    if (chosen === 'request' || chosen === 'response') return chosen
+    const hasRequestRules = analysisObj?.items?.some(
+      (itm) => !itm.is_response && itm.suggested_transformations?.length > 0,
+    )
+    const hasResponseRules = analysisObj?.items?.some(
+      (itm) => itm.is_response && itm.suggested_transformations?.length > 0,
+    )
+    if (hasRequestRules) return 'request'
+    if (hasResponseRules) return 'response'
+    return null
   }
 
-  // Stage 5 / Step 2: Compare Two Live APIs via POST /api/diff/live
-  const handleCompareLiveApis = async () => {
-    if (!v1Url.trim() || !v2Url.trim()) {
-      setLiveCompareError('Please enter both Legacy V1 and Modern V2 base URLs.')
-      return
-    }
-
-    setIsLiveComparing(true)
-    setLiveCompareError(null)
-    setDiffError(null)
-    setV1ConnError(null)
-    setV2ConnError(null)
-
-    try {
-      const liveData = await apiPost('/diff/live', {
-        v1_base_url: v1Url.trim(),
-        v2_base_url: v2Url.trim(),
-      })
-
-      setV1Meta(liveData.v1_metadata)
-      setV2Meta(liveData.v2_metadata)
-      setV1ConnStatus('connected')
-      setV2ConnStatus('connected')
-      setDiffResult(liveData.diff)
-      setActiveStudioTab('diff')
-
-      // Ensure specV1 & specV2 editors hold the discovered specs for Step 3 & Step 4
-      if (!specV1.trim() || !specV2.trim()) {
-        const [d1, d2] = await Promise.all([
-          apiPost('/discover', { base_url: v1Url.trim() }),
-          apiPost('/discover', { base_url: v2Url.trim() }),
-        ])
-        setSpecV1(JSON.stringify(d1.spec, null, 2))
-        setSpecV2(JSON.stringify(d2.spec, null, 2))
-      }
-    } catch (err) {
-      console.error('Live comparison error:', err)
-      setLiveCompareError(err.message || 'Live API comparison failed.')
-    } finally {
-      setIsLiveComparing(false)
-    }
-  }
-
-  // Step 5: Execute compiled WASM adapter against real V2 payload & verify V1 contract parity
-  const handleVerifyAdapterContract = async (overrideAdapterId = null, overrideV2Payload = null) => {
-    const targetAdapterId = overrideAdapterId || adapterSpec?.adapter_id
-    if (!targetAdapterId) {
-      setVerifyError('Please generate and compile a WebAssembly adapter first.')
-      return
-    }
-
-    setIsVerifying(true)
-    setVerifyError(null)
-
-    try {
-      const requestBody = {
-        adapter_id: targetAdapterId,
-      }
-
-      if (v1ConnStatus === 'connected' && v2ConnStatus === 'connected') {
-        requestBody.v1_base_url = v1Url.trim()
-        requestBody.v1_endpoint_path = v1SampleEndpoint.trim() || '/api/v1/orders/101'
-        requestBody.v2_base_url = v2Url.trim()
-        requestBody.v2_endpoint_path = v2SampleEndpoint.trim() || '/api/v2/orders/101'
-      } else if (overrideV2Payload) {
-        requestBody.v2_payload = overrideV2Payload
-      } else {
-        throw new Error('Connect live V1 & V2 services first so actual V2 and V1 payloads can be fetched for verification.')
-      }
-
-      const data = await apiPost('/adapter/verify', requestBody)
-      setVerifyResult(data)
-      if (data.v2_input) {
-        setWasmInputPayload(JSON.stringify(data.v2_input, null, 2))
-      }
-      if (data.wasm_output) {
-        setWasmOutputPayload(data.wasm_output)
-        setWasmExecTime(data.execution_time_ms)
-      }
-    } catch (err) {
-      console.error('Adapter verification error:', err)
-      setVerifyError(err.message || 'Failed to verify WebAssembly adapter against V1 contract.')
-    } finally {
-      setIsVerifying(false)
-    }
-  }
-
-  // Milestone 4 + Step 4: Generate Adapter Spec, Rust Source, Compile to WebAssembly, and Run
-  const handleGenerateAndCompileAdapter = async (overrideDirection = null) => {
+  const handleCompileWasmAdapter = async (overrideDir = null) => {
     if (!specV1.trim() || !specV2.trim()) {
-      setAdapterError('Please provide both Specification v1 and Specification v2 (discover live APIs or paste specs).')
+      setAdapterError('Provide V1 and V2 specifications first.')
       return
     }
 
     setIsAdapterLoading(true)
     setAdapterError(null)
+    setExecResult(null)
     setVerifyResult(null)
-    setVerifyError(null)
 
     try {
-      let currentAnalysis = fixResult
+      let analysis = fixResult
       let parsedSample = null
-      try {
-        if (samplePayloadText.trim()) parsedSample = JSON.parse(samplePayloadText)
-      } catch {
-        // ignore invalid optional sample
+      if (samplePayloadText.trim()) {
+        try {
+          parsedSample = JSON.parse(samplePayloadText)
+        } catch {
+          parsedSample = null
+        }
       }
 
-      // Ensure compatibility rules exist first if user jumped straight to Fix generation
-      if (!currentAnalysis) {
-        const inferredTargetPath = v2Meta?.paths?.find((p) => (v2Meta?.methods?.[p] || []).includes('POST')) || '/users'
-        currentAnalysis = await apiPost('/analyze-fixes', {
+      const inferred = inferTargetEndpoint()
+      if (!analysis) {
+        analysis = await apiPost('/analyze-fixes', {
           spec_v1: specV1,
           spec_v2: specV2,
           sample_request: parsedSample,
-          target_path: inferredTargetPath,
-          target_method: 'POST',
+          target_path: inferred.path,
+          target_method: inferred.method,
         })
-        setFixResult(currentAnalysis)
+        setFixResult(analysis)
       }
 
-      const chosenDirPref = typeof overrideDirection === 'string' ? overrideDirection : adapterDirection
-      const hasResponseRules = currentAnalysis?.items?.some(
-        (itm) => itm.is_response && itm.suggested_transformations?.length > 0
-      )
-      const effectiveDirection =
-        chosenDirPref === 'response' || chosenDirPref === 'request'
-          ? chosenDirPref
-          : hasResponseRules
-          ? 'response'
-          : null
-
+      const effectiveDir = resolveEffectiveDirection(analysis, overrideDir)
       const adapterId =
-        effectiveDirection === 'response'
+        effectiveDir === 'response'
           ? 'adapter_compat_response'
-          : effectiveDirection === 'request'
+          : effectiveDir === 'request'
           ? 'adapter_compat_request'
           : 'adapter_user_service'
 
-      // 1. Build Adapter Spec from validated compatibility rules
       const builtSpec = await apiPost('/adapter/spec', {
-        analysis: currentAnalysis,
+        analysis,
         spec_v1: specV1,
         spec_v2: specV2,
         sample_request: parsedSample,
         adapter_id: adapterId,
-        source_api: effectiveDirection === 'response' ? (v2Meta?.version || '2.0.0') : (v1Meta?.version || '1.0.0'),
-        target_api: effectiveDirection === 'response' ? (v1Meta?.version || '1.0.0') : (v2Meta?.version || '2.0.0'),
-        target_path: effectiveDirection === 'response' ? v1SampleEndpoint : v2SampleEndpoint,
-        target_method: effectiveDirection === 'response' ? 'GET' : 'POST',
-        direction: effectiveDirection,
+        source_api: effectiveDir === 'response' ? v2Meta?.version || '2.0.0' : v1Meta?.version || '1.0.0',
+        target_api: effectiveDir === 'response' ? v1Meta?.version || '1.0.0' : v2Meta?.version || '2.0.0',
+        target_path: inferred.path,
+        target_method: effectiveDir === 'response' ? 'GET' : inferred.method,
+        direction: effectiveDir,
       })
       setAdapterSpec(builtSpec)
 
-      // 2. Synthesize Rust Source
-      const genData = await apiPost('/adapter/generate', { adapter_spec: builtSpec })
-      setRustSource(genData.rust_source)
+      const genRes = await apiPost('/adapter/generate', { adapter_spec: builtSpec })
+      setRustSource(genRes.rust_source)
 
-      // 3. Compile to real WebAssembly (wasm32-wasip1)
-      const compData = await apiPost('/adapter/compile', {
+      const compRes = await apiPost('/adapter/compile', {
         adapter_spec: builtSpec,
         target: 'wasm32-wasip1',
         release: false,
       })
-      setCompileResult(compData)
-      setActiveStudioTab('adapter')
+      setCompileResult(compRes)
+      setActiveNav('adapter')
 
-      if (!compData.success) {
-        throw new Error(compData.error_message || 'WebAssembly compilation failed.')
-      }
-
-      // 4. Execute & Verify in Wasmtime immediately when live APIs are connected in response mode
-      if (effectiveDirection === 'response' && v1ConnStatus === 'connected' && v2ConnStatus === 'connected') {
-        await handleVerifyAdapterContract(builtSpec.adapter_id)
+      if (!compRes.success) {
+        throw new Error(compRes.error_message || 'WebAssembly compilation failed.')
       }
     } catch (err) {
-      console.error('Adapter build error:', err)
-      setAdapterError(err.message || 'Failed to generate and compile WebAssembly adapter.')
+      setAdapterError(err.message || 'Failed to generate and compile WASM adapter.')
     } finally {
       setIsAdapterLoading(false)
     }
   }
 
-  // Milestone 4: Live Execution of JSON Payload in Compiled WebAssembly Module
-  const handleExecuteWasmAdapter = async () => {
-    setIsWasmExecuting(true)
-    setWasmExecError(null)
-    setWasmOutputPayload(null)
-
+  const handleExecuteOnly = async () => {
+    if (!compileResult?.success || !adapterSpec?.adapter_id) {
+      setExecError('Compile a WebAssembly adapter first before executing.')
+      return
+    }
+    let parsedInput
     try {
-      let parsedInput
-      try {
-        parsedInput = JSON.parse(wasmInputPayload)
-      } catch {
-        throw new Error('Input payload is not valid JSON. Please check syntax.')
-      }
+      parsedInput = JSON.parse(wasmInputPayload)
+    } catch {
+      setExecError('Sample input payload is not valid JSON.')
+      return
+    }
 
-      const adapterId = adapterSpec?.adapter_id || 'adapter_user_service'
-      let res
-      const body = JSON.stringify({
-        adapter_id: adapterId,
+    setIsExecuting(true)
+    setExecError(null)
+    try {
+      const data = await apiPost('/adapter/execute', {
+        adapter_id: adapterSpec.adapter_id,
         input_payload: parsedInput,
       })
-      const headers = { 'Content-Type': 'application/json' }
-
-      try {
-        res = await fetch('/api/adapter/execute', { method: 'POST', headers, body })
-      } catch {
-        res = await fetch('http://127.0.0.1:8000/api/adapter/execute', { method: 'POST', headers, body })
+      if (!data.success) {
+        throw new Error(data.error_message || 'WebAssembly execution failed.')
       }
-
-      const data = await res.json()
-      if (!res.ok || !data.success) {
-        throw new Error(data.error_message || data.detail || 'WebAssembly execution returned an error.')
-      }
-
-      setWasmOutputPayload(data.output_payload)
-      setWasmExecTime(data.execution_time_ms)
+      setExecResult({
+        input: parsedInput,
+        output: data.output_payload,
+        latencyMs: data.execution_time_ms,
+      })
     } catch (err) {
-      console.error('WASM execution error:', err)
-      setWasmExecError(err.message || 'Failed to execute WebAssembly module.')
+      setExecResult(null)
+      setExecError(err.message || 'WASM execution error.')
     } finally {
-      setIsWasmExecuting(false)
+      setIsExecuting(false)
     }
   }
 
-  const copyRustToClipboard = () => {
-    navigator.clipboard.writeText(rustSource)
-    setCopiedRust(true)
-    setTimeout(() => setCopiedRust(false), 2000)
+  const handleExecuteAndVerify = async () => {
+    if (!compileResult?.success || !adapterSpec?.adapter_id) {
+      setExecError('Compile a WebAssembly adapter first before verifying.')
+      return
+    }
+
+    let parsedInput
+    try {
+      parsedInput = JSON.parse(wasmInputPayload)
+    } catch {
+      setExecError('Sample input payload is not valid JSON.')
+      return
+    }
+
+    let parsedExpected = null
+    if (expectedOutputText.trim()) {
+      try {
+        parsedExpected = JSON.parse(expectedOutputText)
+      } catch {
+        setExecError('Expected output JSON is invalid.')
+        return
+      }
+    }
+
+    const effectiveDir = resolveEffectiveDirection(fixResult)
+    const targetSpecRaw = effectiveDir === 'response' ? specV1 : specV2
+    if (!parsedExpected && !targetSpecRaw.trim()) {
+      setExecError('Provide a Target Specification (V2/V1) or an Expected Output JSON to verify the contract.')
+      return
+    }
+
+    setIsVerifying(true)
+    setExecError(null)
+    try {
+      const verifyBody = {
+        adapter_id: adapterSpec.adapter_id,
+        input_payload: parsedInput,
+      }
+      if (parsedExpected) {
+        verifyBody.expected_v1_payload = parsedExpected
+      } else {
+        verifyBody.target_spec = targetSpecRaw
+        verifyBody.target_path = verifyPath.trim() || '/users'
+        verifyBody.target_method = verifyMethod || (effectiveDir === 'response' ? 'GET' : 'POST')
+        verifyBody.direction = effectiveDir || 'request'
+      }
+
+      const data = await apiPost('/adapter/verify', verifyBody)
+      setVerifyResult(data)
+      setExecResult({
+        input: data.v2_input ?? parsedInput,
+        output: data.wasm_output,
+        latencyMs: data.execution_time_ms,
+      })
+    } catch (err) {
+      setVerifyResult(null)
+      setExecError(err.message || 'Contract verification failed.')
+    } finally {
+      setIsVerifying(false)
+    }
   }
 
-  const filteredChanges = diffResult?.changes?.filter((c) => {
+  const copyRustSource = () => {
+    if (!rustSource) return
+    navigator.clipboard.writeText(rustSource)
+    setCopiedRust(true)
+    setTimeout(() => setCopiedRust(false), 1800)
+  }
+
+  const filteredChanges = (diffResult?.changes || []).filter((c) => {
     if (changeFilter === 'breaking') return c.category === 'BREAKING'
     if (changeFilter === 'non_breaking') return c.category === 'NON_BREAKING'
     return true
-  }) || []
+  })
+
+  const activeDirResolved = resolveEffectiveDirection(fixResult)
+  const specV1Lines = specV1 ? specV1.split('\n').length : 0
+  const specV2Lines = specV2 ? specV2.split('\n').length : 0
 
   return (
-    <div className="app-container">
-      {/* Brand Header */}
-      <header className="app-header">
-        <div className="brand-badge">
-          <span className="dot"></span>
-          <span>B.Tech CSE Capstone Project • Milestone 4 Active</span>
-        </div>
-        <h1 className="app-title">APIBridge AI</h1>
-        <p className="app-subtitle">
-          Autonomous API Breaking-Change Detection, Intelligent Schema Reasoning, and Dynamic WebAssembly Adapter Generation.
-        </p>
-      </header>
-
-      {/* Backend Live Status Banner */}
-      <section className={`status-card ${backendStatus}`}>
-        <div className="status-card-header">
-          <div className="status-indicator">
-            <span className={`pulse-pill ${backendStatus}`}></span>
-            <div>
-              <h2 className="status-title">
-                {backendStatus === 'connected' && 'FastAPI Backend Operational'}
-                {backendStatus === 'connecting' && 'Connecting to Backend...'}
-                {backendStatus === 'error' && 'Backend Disconnected (Port 8000)'}
-              </h2>
-              <p className="status-desc">
-                {backendStatus === 'connected'
-                  ? `Live link verified at ${lastChecked}`
-                  : 'Probing http://127.0.0.1:8000/health'}
-              </p>
+    <div className="app-shell">
+      {/* Header */}
+      <header className="top-bar">
+        <div className="brand-group">
+          <div className="brand-mark">AB</div>
+          <div>
+            <div className="brand-title">APIBridge AI</div>
+            <div className="brand-subtitle">
+              OpenAPI Breaking-Change Detection &amp; WebAssembly Compatibility Repair
             </div>
+          </div>
+        </div>
+
+        <div className="btn-row">
+          <div className={`health-chip ${backendStatus}`}>
+            <span className="health-dot" />
+            <span>
+              Backend:{' '}
+              {backendStatus === 'connected'
+                ? `Connected${latency !== null ? ` (${latency} ms)` : ''}`
+                : backendStatus === 'connecting'
+                ? 'Connecting...'
+                : 'Offline'}
+            </span>
+            {lastChecked && <span style={{ color: 'var(--text-muted)' }}>• {lastChecked}</span>}
           </div>
           <button
-            id="ping-backend-btn"
-            className="ping-button"
-            onClick={checkBackend}
+            type="button"
+            className="btn btn-sm"
+            onClick={refreshHealth}
             disabled={loadingHealth}
           >
-            {loadingHealth ? 'Pinging...' : '⚡ Refresh Health Check'}
+            {loadingHealth ? 'Checking...' : 'Refresh'}
           </button>
         </div>
+      </header>
 
-        <div className="metrics-grid">
-          <div className="metric-item">
-            <span className="metric-label">Service</span>
-            <span className="metric-value">
-              {healthData?.service || 'apibridge-backend'}
-            </span>
-          </div>
+      {/* Primary Section Navigation */}
+      <nav className="main-nav" aria-label="Primary Sections">
+        {NAV_ITEMS.map((item) => {
+          let countBadge = null
+          let badgeTone = ''
+          if (item.id === 'changes' && diffResult) {
+            countBadge = diffResult.breaking_count > 0 ? `${diffResult.breaking_count} breaking` : `${diffResult.total_changes}`
+            badgeTone = diffResult.breaking_count > 0 ? 'danger' : 'success'
+          } else if (item.id === 'fixes' && fixResult) {
+            countBadge = `${fixResult.fixes_validated_count + fixResult.fixes_generated_count} fixes`
+          } else if (item.id === 'adapter' && compileResult) {
+            countBadge = compileResult.success ? 'WASM OK' : 'FAILED'
+            badgeTone = compileResult.success ? 'success' : 'danger'
+          } else if (item.id === 'execute' && verifyResult) {
+            countBadge = verifyResult.passed ? 'PASS' : 'FAIL'
+            badgeTone = verifyResult.passed ? 'success' : 'danger'
+          }
 
-          <div className="metric-item">
-            <span className="metric-label">Health Status</span>
-            <span className={`metric-value ${backendStatus === 'connected' ? 'highlight' : ''}`}>
-              {backendStatus === 'connected' ? healthData?.status?.toUpperCase() : 'OFFLINE'}
-            </span>
-          </div>
-
-          <div className="metric-item">
-            <span className="metric-label">API Version</span>
-            <span className="metric-value">
-              {rootData?.version || '0.1.0'}
-            </span>
-          </div>
-
-          <div className="metric-item">
-            <span className="metric-label">Round-Trip Latency</span>
-            <span className="metric-value">
-              {latency !== null ? `${latency} ms` : '—'}
-            </span>
-          </div>
-        </div>
-      </section>
-
-      {/* Guided End-to-End Workflow Progress Strip */}
-      <section className="workflow-stepper-card">
-        <div className="workflow-stepper-title">End-to-End Compatibility Pipeline</div>
-        <div className="workflow-steps-row">
-          <div className={`workflow-step-pill ${v1ConnStatus === 'connected' && v2ConnStatus === 'connected' ? 'done' : isDiscovering ? 'active' : ''}`}>
-            <span>{v1ConnStatus === 'connected' && v2ConnStatus === 'connected' ? '✓' : '1.'}</span>
-            <span>Connect V1 &amp; V2</span>
-          </div>
-          <div className={`workflow-step-pill ${v1Meta && v2Meta ? 'done' : isDiscovering ? 'active' : ''}`}>
-            <span>{v1Meta && v2Meta ? '✓' : '2.'}</span>
-            <span>Discover Specs</span>
-          </div>
-          <div className={`workflow-step-pill ${diffResult ? 'done' : isLiveComparing || isDiffLoading ? 'active' : ''}`}>
-            <span>{diffResult ? '✓' : '3.'}</span>
-            <span>Compare APIs</span>
-          </div>
-          <div className={`workflow-step-pill ${diffResult ? 'done' : ''}`}>
-            <span>{diffResult ? '✓' : '4.'}</span>
-            <span>Breaking Changes</span>
-          </div>
-          <div className={`workflow-step-pill ${fixResult ? 'done' : isFixLoading ? 'active' : ''}`}>
-            <span>{fixResult ? '✓' : '5.'}</span>
-            <span>AI Compat Rules</span>
-          </div>
-          <div className={`workflow-step-pill ${compileResult?.success ? 'done' : isAdapterLoading ? 'active' : ''}`}>
-            <span>{compileResult?.success ? '✓' : '6.'}</span>
-            <span>Compile WASM</span>
-          </div>
-          <div className={`workflow-step-pill ${wasmOutputPayload ? 'done' : isWasmExecuting ? 'active' : ''}`}>
-            <span>{wasmOutputPayload ? '✓' : '7.'}</span>
-            <span>Execute WASM</span>
-          </div>
-          <div className={`workflow-step-pill ${verifyResult?.passed ? 'done' : isVerifying ? 'active' : ''}`}>
-            <span>{verifyResult?.passed ? '✓' : '8.'}</span>
-            <span>Verify V1 Contract</span>
-          </div>
-        </div>
-      </section>
-
-      {/* Stage 5 & E2E Demo: Live API Discovery & Comparison */}
-      <section className="live-discovery-card" id="live-discovery-card">
-        <div className="studio-header">
-          <div className="studio-title-wrap">
-            <span className="studio-badge" style={{ background: 'rgba(56, 189, 248, 0.15)', color: '#7dd3fc', borderColor: 'rgba(56, 189, 248, 0.35)' }}>
-              Live APIs • OpenAPI Discovery
-            </span>
-            <h2 className="studio-title">Live Service Connection &amp; API Discovery</h2>
-            <p className="studio-subtitle">
-              Connect directly through the APIBridge backend to running Legacy V1 and Modern V2 services, inspect discovered OpenAPI contracts, and compare versions.
-            </p>
-          </div>
-          <div className="studio-actions">
+          return (
             <button
-              id="discover-apis-btn"
+              key={item.id}
               type="button"
-              className="btn-secondary"
-              onClick={handleDiscoverApis}
-              disabled={isDiscovering || isLiveComparing}
+              className={`nav-tab ${activeNav === item.id ? 'active' : ''}`}
+              onClick={() => setActiveNav(item.id)}
             >
-              {isDiscovering ? 'Discovering Specs...' : '🔌 Connect / Discover APIs'}
+              <span>{item.label}</span>
+              {countBadge !== null && <span className={`nav-count ${badgeTone}`}>{countBadge}</span>}
             </button>
-            <button
-              id="compare-live-apis-btn"
-              type="button"
-              className="btn-primary"
-              onClick={handleCompareLiveApis}
-              disabled={isLiveComparing || isDiscovering}
-            >
-              {isLiveComparing ? 'Comparing Live APIs...' : '⚡ Compare Live APIs'}
-            </button>
-          </div>
-        </div>
+          )
+        })}
+      </nav>
 
-        {liveCompareError && (
-          <div className="diff-error-banner">
-            <span style={{ fontSize: '18px' }}>⚠️</span>
+      {/* SECTION 1: OVERVIEW */}
+      {activeNav === 'overview' && (
+        <section className="panel">
+          <div className="panel-header">
             <div>
-              <div className="error-title">Live Discovery / Comparison Error</div>
-              <div>{liveCompareError}</div>
+              <h1 className="panel-title">Compatibility Repair Pipeline</h1>
+              <p className="panel-desc">
+                Deterministic OpenAPI comparison, AI compatibility reasoning, native Rust/WebAssembly adapter compilation, and real Wasmtime verification.
+              </p>
             </div>
-          </div>
-        )}
-
-        <div className="discovery-inputs-grid">
-          {/* V1 Service Box */}
-          <div className={`discovery-service-box ${v1ConnStatus}`}>
-            <div className="discovery-service-header">
-              <span className="editor-title">
-                <span className="spec-tag spec-tag-v1">LEGACY V1</span>
-                Baseline Service URL
-              </span>
-              <span className={`discovery-status-pill ${v1ConnStatus}`}>
-                {v1ConnStatus === 'connected' && '● Connected'}
-                {v1ConnStatus === 'connecting' && '◌ Discovering'}
-                {v1ConnStatus === 'error' && '✕ Unreachable'}
-                {v1ConnStatus === 'idle' && '○ Not Connected'}
-              </span>
-            </div>
-            <input
-              id="v1-url-input"
-              type="text"
-              className="url-input"
-              value={v1Url}
-              onChange={(e) => setV1Url(e.target.value)}
-              placeholder="http://127.0.0.1:8001"
-            />
-            {v1ConnError && (
-              <div style={{ fontSize: '12px', color: '#fda4af' }}>⚠️ {v1ConnError}</div>
-            )}
-            {v1Meta && (
-              <div className="discovered-meta-box">
-                <div>
-                  <strong style={{ color: '#f8fafc' }}>{v1Meta.title || 'Unnamed API'}</strong>{' '}
-                  <span>(v{v1Meta.version || '?'} • OpenAPI {v1Meta.openapi_version})</span>
-                </div>
-                <div>Operations: <strong>{v1Meta.operations_count}</strong></div>
-                <div className="discovered-paths-row">
-                  {v1Meta.paths.map((p) => (
-                    <span key={p} className="discovered-path-chip">
-                      {(v1Meta.methods?.[p] || []).join('/')} {p}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* V2 Service Box */}
-          <div className={`discovery-service-box ${v2ConnStatus}`}>
-            <div className="discovery-service-header">
-              <span className="editor-title">
-                <span className="spec-tag spec-tag-v2">MODERN V2</span>
-                Target Service URL
-              </span>
-              <span className={`discovery-status-pill ${v2ConnStatus}`}>
-                {v2ConnStatus === 'connected' && '● Connected'}
-                {v2ConnStatus === 'connecting' && '◌ Discovering'}
-                {v2ConnStatus === 'error' && '✕ Unreachable'}
-                {v2ConnStatus === 'idle' && '○ Not Connected'}
-              </span>
-            </div>
-            <input
-              id="v2-url-input"
-              type="text"
-              className="url-input"
-              value={v2Url}
-              onChange={(e) => setV2Url(e.target.value)}
-              placeholder="http://127.0.0.1:8002"
-            />
-            {v2ConnError && (
-              <div style={{ fontSize: '12px', color: '#fda4af' }}>⚠️ {v2ConnError}</div>
-            )}
-            {v2Meta && (
-              <div className="discovered-meta-box">
-                <div>
-                  <strong style={{ color: '#f8fafc' }}>{v2Meta.title || 'Unnamed API'}</strong>{' '}
-                  <span>(v{v2Meta.version || '?'} • OpenAPI {v2Meta.openapi_version})</span>
-                </div>
-                <div>Operations: <strong>{v2Meta.operations_count}</strong></div>
-                <div className="discovered-paths-row">
-                  {v2Meta.paths.map((p) => (
-                    <span key={p} className="discovered-path-chip">
-                      {(v2Meta.methods?.[p] || []).join('/')} {p}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {diffResult && v1Meta && v2Meta && (
-          <div className="live-comparison-banner">
-            <div>
-              <div style={{ fontSize: '14px', fontWeight: 700, color: '#f8fafc' }}>
-                {v1Meta.title} (v{v1Meta.version}) &rarr; {v2Meta.title} (v{v2Meta.version})
-              </div>
-              <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '4px' }}>
-                {diffResult.summary_message}
-              </div>
-            </div>
-            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+            <div className="btn-row">
               <button
                 type="button"
-                className="btn-primary"
-                onClick={handleRunCompatibilityAndFixes}
-                disabled={isFixLoading || !specV1 || !specV2}
+                className="btn"
+                onClick={async () => {
+                  await handleLoadSampleSpecs()
+                  setActiveNav('compare')
+                }}
               >
-                {isFixLoading ? 'Analyzing Compatibility...' : '🤖 Analyze Compatibility & Rules'}
+                Load Sample Specs &amp; Start
               </button>
               <button
                 type="button"
-                className="btn-secondary"
-                onClick={() => handleGenerateAndCompileAdapter()}
-                disabled={isAdapterLoading || !specV1 || !specV2}
+                className="btn btn-primary"
+                onClick={() => setActiveNav('compare')}
               >
-                {isAdapterLoading ? 'Compiling WASM...' : '🔧 Generate Compatibility Fix (WASM)'}
+                Open Compare APIs &rarr;
               </button>
             </div>
           </div>
-        )}
-      </section>
 
-      {/* Milestone 2: OpenAPI Diff Studio */}
-      <section className="diff-studio-card">
-        <div className="studio-header">
-          <div className="studio-title-wrap">
-            <span className="studio-badge">Milestone 2 • Core Engine</span>
-            <h2 className="studio-title">OpenAPI Structural Diff Engine</h2>
-            <p className="studio-subtitle">
-              Upload or paste OpenAPI v1 & v2 specifications (JSON/YAML) for deterministic breaking-change detection.
-            </p>
-          </div>
-          <div className="studio-actions">
-            <button
-              id="load-samples-btn"
-              type="button"
-              className="btn-secondary"
-              onClick={loadSampleSpecs}
-            >
-              📂 Load Sample v1 & v2 Specs
-            </button>
-            <button
-              id="clear-specs-btn"
-              type="button"
-              className="btn-secondary"
-              onClick={() => {
-                setSpecV1('')
-                setSpecV2('')
-                setDiffResult(null)
-                setFixResult(null)
-                setDiffError(null)
-                setFixError(null)
-                setAdapterSpec(null)
-                setRustSource('')
-                setCompileResult(null)
-                setAdapterError(null)
-                setWasmOutputPayload(null)
-                setWasmExecTime(null)
-                setWasmExecError(null)
-                setVerifyResult(null)
-                setVerifyError(null)
-              }}
-            >
-              ✕ Clear
-            </button>
-            <button
-              id="run-diff-btn"
-              type="button"
-              className="btn-secondary"
-              onClick={handleRunDiff}
-              disabled={isDiffLoading || isFixLoading || isAdapterLoading || !specV1 || !specV2}
-            >
-              {isDiffLoading ? 'Comparing Specs...' : '⚡ Run Structural Diff'}
-            </button>
-            <button
-              id="run-fixes-btn"
-              type="button"
-              className="btn-secondary"
-              onClick={handleRunCompatibilityAndFixes}
-              disabled={isFixLoading || isDiffLoading || isAdapterLoading || !specV1 || !specV2}
-            >
-              {isFixLoading ? 'Analyzing with Gemini...' : '🤖 Analyze Compatibility (Gemini)'}
-            </button>
-            <button
-              id="run-adapter-btn"
-              type="button"
-              className="btn-primary"
-              style={{ background: 'linear-gradient(135deg, #ea580c 0%, #c2410c 100%)', borderColor: 'rgba(251, 146, 60, 0.4)' }}
-              onClick={handleGenerateAndCompileAdapter}
-              disabled={isAdapterLoading || isFixLoading || isDiffLoading || !specV1 || !specV2}
-            >
-              {isAdapterLoading ? 'Compiling to WASM...' : '🦀 Generate & Compile WASM Adapter'}
-            </button>
-          </div>
-        </div>
-
-        {/* Error Notifications */}
-        {(diffError || fixError || adapterError) && (
-          <div className="diff-error-banner" id="diff-error-message">
-            <span style={{ fontSize: '18px' }}>⚠️</span>
-            <div>
-              <div className="error-title">Analysis / Compilation Error</div>
-              <div>{diffError || fixError || adapterError}</div>
+          <div className="workflow-list">
+            <div className={`workflow-item ${specV1 && specV2 ? 'done' : ''}`}>
+              <span className="workflow-step-num">STEP 01</span>
+              <h3>Provide V1 &amp; V2 Specs</h3>
+              <p>Paste JSON/YAML, upload `.yaml`/`.json` files, or discover specs from URLs.</p>
+            </div>
+            <div className={`workflow-item ${diffResult ? 'done' : ''}`}>
+              <span className="workflow-step-num">STEP 02</span>
+              <h3>Compare APIs</h3>
+              <p>Run the deterministic structural diff engine across endpoints, parameters, and schemas.</p>
+            </div>
+            <div className={`workflow-item ${diffResult ? 'done' : ''}`}>
+              <span className="workflow-step-num">STEP 03</span>
+              <h3>Review Breaking Changes</h3>
+              <p>Inspect affected endpoint, HTTP method, old/new definitions, and breakage rationale.</p>
+            </div>
+            <div className={`workflow-item ${fixResult ? 'done' : ''}`}>
+              <span className="workflow-step-num">STEP 04</span>
+              <h3>Fix Suggestions</h3>
+              <p>Generate field mappings, split/combine transformations, and type coercions.</p>
+            </div>
+            <div className={`workflow-item ${compileResult?.success ? 'done' : ''}`}>
+              <span className="workflow-step-num">STEP 05</span>
+              <h3>Compile WASM Adapter</h3>
+              <p>Synthesize safe Rust source and compile a `wasm32-wasip1` binary via Cargo.</p>
+            </div>
+            <div className={`workflow-item ${wasmInputPayload.trim() ? 'done' : ''}`}>
+              <span className="workflow-step-num">STEP 06</span>
+              <h3>Supply Sample Payload</h3>
+              <p>Provide a JSON input payload matching the client contract.</p>
+            </div>
+            <div className={`workflow-item ${execResult ? 'done' : ''}`}>
+              <span className="workflow-step-num">STEP 07</span>
+              <h3>Execute Adapter</h3>
+              <p>Run the actual `.wasm` module in Wasmtime and compare input vs output side by side.</p>
+            </div>
+            <div className={`workflow-item ${verifyResult?.passed ? 'done' : ''}`}>
+              <span className="workflow-step-num">STEP 08</span>
+              <h3>Verify Contract</h3>
+              <p>Validate transformed JSON against the target OpenAPI schema with PASS/FAIL output.</p>
             </div>
           </div>
-        )}
+        </section>
+      )}
 
-        {/* Specification Editors */}
-        <div className="diff-editors-grid">
-          {/* Spec v1 Panel */}
-          <div className="spec-editor-box">
-            <div className="editor-header">
-              <span className="editor-title">
-                <span className="spec-tag spec-tag-v1">BASELINE</span>
-                Specification v1 (Legacy)
-              </span>
-              <div className="editor-tools">
-                <label className="upload-btn-label">
-                  📁 Upload v1
+      {/* SECTION 2: COMPARE APIS */}
+      {activeNav === 'compare' && (
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h1 className="panel-title">API Version Comparison</h1>
+              <p className="panel-desc">
+                Supply OpenAPI V1 and V2 specifications via paste, file upload, built-in samples, or live `/openapi.json` URL discovery.
+              </p>
+            </div>
+            <div className="btn-row">
+              <button type="button" className="btn" onClick={handleLoadSampleSpecs}>
+                Load Sample OpenAPI Specs
+              </button>
+              <button
+                type="button"
+                id="compare-specs-btn"
+                className="btn btn-primary"
+                onClick={handleCompareSpecs}
+                disabled={isDiffLoading || !specV1.trim() || !specV2.trim()}
+              >
+                {isDiffLoading ? 'Comparing...' : 'Compare Specifications'}
+              </button>
+            </div>
+          </div>
+
+          {diffError && <div className="alert error">{diffError}</div>}
+
+          {/* Optional Live OpenAPI Discovery */}
+          <details className="sub-surface">
+            <summary style={{ cursor: 'pointer', fontSize: '13px', fontWeight: 600 }}>
+              Optional: Discover Specifications from Running OpenAPI URLs
+            </summary>
+            <div className="grid-2" style={{ marginTop: '8px' }}>
+              <div className="field-group">
+                <label className="field-label" htmlFor="v1-url-input">
+                  API V1 Base URL
+                </label>
+                <input
+                  id="v1-url-input"
+                  type="text"
+                  className="text-input mono"
+                  value={v1Url}
+                  onChange={(e) => setV1Url(e.target.value)}
+                  placeholder="http://127.0.0.1:8001"
+                />
+              </div>
+              <div className="field-group">
+                <label className="field-label" htmlFor="v2-url-input">
+                  API V2 Base URL
+                </label>
+                <input
+                  id="v2-url-input"
+                  type="text"
+                  className="text-input mono"
+                  value={v2Url}
+                  onChange={(e) => setV2Url(e.target.value)}
+                  placeholder="http://127.0.0.1:8002"
+                />
+              </div>
+            </div>
+            {discoveryError && <div className="alert error">{discoveryError}</div>}
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn"
+                onClick={handleDiscoverLiveSpecs}
+                disabled={isDiscovering || !v1Url.trim() || !v2Url.trim()}
+              >
+                {isDiscovering ? 'Discovering & Comparing...' : 'Discover & Compare Live URLs'}
+              </button>
+              {v1Meta && v2Meta && (
+                <span className="editor-meta">
+                  Loaded: {v1Meta.title} ({v1Meta.version}) &rarr; {v2Meta.title} ({v2Meta.version})
+                </span>
+              )}
+            </div>
+          </details>
+
+          {/* Dual Code Editors for V1 and V2 OpenAPI */}
+          <div className="grid-2">
+            <div className="editor-pane">
+              <div className="editor-header">
+                <div>
+                  <span className="editor-title">OpenAPI V1 (Baseline)</span>{' '}
+                  <span className="editor-meta">• {specV1Lines} lines</span>
+                </div>
+                <label className="btn btn-sm" style={{ cursor: 'pointer' }}>
+                  Upload File
                   <input
                     type="file"
-                    accept=".json,.yaml,.yml"
+                    accept=".yaml,.yml,.json,.txt"
                     style={{ display: 'none' }}
                     onChange={(e) => handleFileUpload(e, 'v1')}
                   />
                 </label>
               </div>
+              <textarea
+                aria-label="OpenAPI V1 Specification"
+                className="code-textarea"
+                value={specV1}
+                onChange={(e) => setSpecV1(e.target.value)}
+                placeholder="Paste OpenAPI V1 JSON or YAML specification..."
+              />
             </div>
-            <textarea
-              id="spec-v1-textarea"
-              className="spec-textarea"
-              placeholder="Paste OpenAPI v1 JSON or YAML here, or click 'Upload v1' / 'Load Sample v1 & v2 Specs'..."
-              value={specV1}
-              onChange={(e) => setSpecV1(e.target.value)}
-            />
-          </div>
 
-          {/* Spec v2 Panel */}
-          <div className="spec-editor-box">
-            <div className="editor-header">
-              <span className="editor-title">
-                <span className="spec-tag spec-tag-v2">TARGET</span>
-                Specification v2 (Updated)
-              </span>
-              <div className="editor-tools">
-                <label className="upload-btn-label">
-                  📁 Upload v2
+            <div className="editor-pane">
+              <div className="editor-header">
+                <div>
+                  <span className="editor-title">OpenAPI V2 (Target)</span>{' '}
+                  <span className="editor-meta">• {specV2Lines} lines</span>
+                </div>
+                <label className="btn btn-sm" style={{ cursor: 'pointer' }}>
+                  Upload File
                   <input
                     type="file"
-                    accept=".json,.yaml,.yml"
+                    accept=".yaml,.yml,.json,.txt"
                     style={{ display: 'none' }}
                     onChange={(e) => handleFileUpload(e, 'v2')}
                   />
                 </label>
               </div>
+              <textarea
+                aria-label="OpenAPI V2 Specification"
+                className="code-textarea"
+                value={specV2}
+                onChange={(e) => setSpecV2(e.target.value)}
+                placeholder="Paste OpenAPI V2 JSON or YAML specification..."
+              />
+            </div>
+          </div>
+
+          <div className="editor-pane">
+            <div className="editor-header">
+              <span className="editor-title">Sample Client Payload JSON (used for validation &amp; testing)</span>
+              <span className="editor-meta">Optional</span>
             </div>
             <textarea
-              id="spec-v2-textarea"
-              className="spec-textarea"
-              placeholder="Paste OpenAPI v2 JSON or YAML here, or click 'Upload v2' / 'Load Sample v1 & v2 Specs'..."
-              value={specV2}
-              onChange={(e) => setSpecV2(e.target.value)}
+              aria-label="Sample Client Payload JSON"
+              className="code-textarea compact"
+              value={samplePayloadText}
+              onChange={(e) => setSamplePayloadText(e.target.value)}
+              placeholder='{"full_name": "Jane Doe", "email": "jane@example.com"}'
             />
           </div>
-        </div>
-
-        {/* Optional Sample Request Payload Inspector */}
-        <div className="sample-payload-box">
-          <div className="sample-payload-header">
-            <div>
-              <span className="sample-payload-title">🧪 Sample Request Payload (v1 Baseline)</span>
-              <span className="sample-payload-desc">
-                Payload fed to the Transformation Engine to evaluate backward compatibility against v2.
-              </span>
-            </div>
-          </div>
-          <textarea
-            id="sample-payload-textarea"
-            className="sample-payload-textarea"
-            rows="3"
-            value={samplePayloadText}
-            onChange={(e) => setSamplePayloadText(e.target.value)}
-            placeholder='{"full_name": "Jane Doe", "email": "jane@example.com", "age": 28}'
-          />
-        </div>
-      </section>
-
-      {/* Results View Tabs (if Fixes, Diff, or Adapter results exist) */}
-      {(fixResult || diffResult || adapterSpec || compileResult) && (
-        <div className="studio-tabs-row">
-          <button
-            className={`studio-tab-btn ${activeStudioTab === 'fixes' ? 'active' : ''}`}
-            onClick={() => setActiveStudioTab('fixes')}
-          >
-            🤖 AI Compatibility & Fix Suggestions {fixResult ? `(${fixResult.total_changes})` : ''}
-          </button>
-          <button
-            className={`studio-tab-btn ${activeStudioTab === 'diff' ? 'active' : ''}`}
-            onClick={() => setActiveStudioTab('diff')}
-          >
-            📊 Structural Diff Details {diffResult ? `(${diffResult.total_changes})` : ''}
-          </button>
-          <button
-            className={`studio-tab-btn ${activeStudioTab === 'adapter' ? 'active' : ''}`}
-            onClick={() => setActiveStudioTab('adapter')}
-          >
-            🦀 Rust & WebAssembly Adapter (Milestone 4) {adapterSpec ? `(${adapterSpec.rules.length} rules)` : ''}
-          </button>
-        </div>
+        </section>
       )}
 
-      {/* TAB 1: AI Compatibility & Fix Suggestions */}
-      {activeStudioTab === 'fixes' && fixResult && (
-        <section className="diff-results-card" id="compatibility-results-card">
-          {/* Verdict Banner */}
-          <div className={`verdict-banner ${fixResult.overall_compatibility.toLowerCase()}`}>
-            <div className="verdict-info">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span className={`verdict-badge ${fixResult.overall_compatibility.toLowerCase()}`}>
-                  {fixResult.overall_compatibility.replace('_', ' ')}
-                </span>
-                <span className="ai-source-tag">
-                  ⚡ {fixResult.ai_provider}
-                </span>
-              </div>
-              <div className="verdict-message">{fixResult.summary_message}</div>
+      {/* SECTION 3: BREAKING CHANGES */}
+      {activeNav === 'changes' && (
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h1 className="panel-title">Breaking Change Detection</h1>
+              <p className="panel-desc">
+                Structural diff results across paths, HTTP methods, parameters, request schemas, and responses.
+              </p>
             </div>
-
-            <div className="results-stats-row">
-              <div className="stat-pill">
-                <span className="stat-num" style={{ color: '#34d399' }}>{fixResult.compatible_count}</span>
-                <span className="stat-label">Compatible</span>
-              </div>
-              <div className="stat-pill">
-                <span className="stat-num" style={{ color: '#f59e0b' }}>{fixResult.potentially_breaking_count}</span>
-                <span className="stat-label">Potentially Breaking</span>
-              </div>
-              <div className="stat-pill">
-                <span className="stat-num" style={{ color: '#f87171' }}>{fixResult.incompatible_count}</span>
-                <span className="stat-label">Incompatible</span>
-              </div>
-              <div className="stat-pill">
-                <span className="stat-num" style={{ color: '#38bdf8' }}>{fixResult.fixes_validated_count + fixResult.fixes_generated_count}</span>
-                <span className="stat-label">Fixes Generated</span>
-              </div>
-              <div className="stat-pill">
-                <span className="stat-num" style={{ color: '#e11d48' }}>{fixResult.manual_intervention_count}</span>
-                <span className="stat-label">Manual Action</span>
-              </div>
+            <div className="btn-row">
               <button
-                id="generate-compat-fix-btn"
                 type="button"
-                className="btn-primary"
-                style={{ background: 'linear-gradient(135deg, #ea580c 0%, #c2410c 100%)', borderColor: 'rgba(251, 146, 60, 0.4)' }}
-                onClick={() => handleGenerateAndCompileAdapter()}
-                disabled={isAdapterLoading}
+                className="btn"
+                onClick={handleCompareSpecs}
+                disabled={isDiffLoading || !specV1.trim() || !specV2.trim()}
               >
-                {isAdapterLoading ? 'Compiling WASM...' : '🔧 Generate Compatibility Fix (Rust & WASM)'}
+                {isDiffLoading ? 'Re-running...' : 'Re-run Comparison'}
+              </button>
+              <button
+                type="button"
+                id="generate-fixes-btn"
+                className="btn btn-primary"
+                onClick={handleGenerateFixSuggestions}
+                disabled={isFixLoading || !specV1.trim() || !specV2.trim()}
+              >
+                {isFixLoading ? 'Analyzing...' : 'Generate Compatibility Suggestions →'}
               </button>
             </div>
           </div>
 
-          {/* Side-by-Side Payload Transformation View */}
-          {fixResult.sample_request_original && fixResult.sample_request_transformed && (
-            <div className="payload-comparison-container">
-              <div className="payload-comparison-header">
+          {fixError && <div className="alert error">{fixError}</div>}
+
+          {!diffResult ? (
+            <div className="empty-box">
+              <span>No comparison results yet. Provide V1 &amp; V2 specifications and click Compare.</span>
+              <button type="button" className="btn btn-primary" onClick={() => setActiveNav('compare')}>
+                Go to Compare APIs
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className={`alert ${diffResult.is_compatible ? 'success' : 'error'}`}>
                 <div>
-                  <h3 className="payload-section-title">🔄 Sample Payload Transformation & Schema Validation</h3>
-                  <p className="payload-section-subtitle">
-                    Transformation engine applied generated fixes to the sample request and verified compliance with v2.
-                  </p>
+                  <strong>{diffResult.is_compatible ? 'COMPATIBLE: ' : 'BREAKING CHANGES DETECTED: '}</strong>
+                  {diffResult.summary_message}
                 </div>
-                {fixResult.payload_validation && (
-                  <span className={`validation-badge ${fixResult.payload_validation.is_valid ? 'valid' : 'invalid'}`}>
-                    {fixResult.payload_validation.is_valid ? '✓ v2 Schema Validated' : '✕ Validation Errors'}
+                {(diffResult.v1_title || diffResult.v2_title) && (
+                  <span className="badge">
+                    {diffResult.v1_title || 'V1'} ({diffResult.v1_version || '?'}) &rarr;{' '}
+                    {diffResult.v2_title || 'V2'} ({diffResult.v2_version || '?'})
                   </span>
                 )}
               </div>
 
-              <div className="payload-grid">
-                <div className="payload-col">
-                  <div className="payload-col-header">
-                    <span className="payload-tag v1">Original Client Request (v1)</span>
-                  </div>
-                  <pre className="payload-pre">
-                    {JSON.stringify(fixResult.sample_request_original, null, 2)}
-                  </pre>
+              <div className="metrics-strip">
+                <div className="metric-box">
+                  <span className="metric-label">Total Changes</span>
+                  <span className="metric-value amber">{diffResult.total_changes}</span>
                 </div>
-
-                <div className="payload-arrow-col">
-                  <span className="payload-arrow">➔</span>
-                  <span className="payload-arrow-label">Transformation Engine</span>
+                <div className="metric-box">
+                  <span className="metric-label">Breaking</span>
+                  <span className="metric-value danger">{diffResult.breaking_count}</span>
                 </div>
-
-                <div className="payload-col">
-                  <div className="payload-col-header">
-                    <span className="payload-tag v2">Transformed Request (v2)</span>
-                  </div>
-                  <pre className="payload-pre">
-                    {JSON.stringify(fixResult.sample_request_transformed, null, 2)}
-                  </pre>
+                <div className="metric-box">
+                  <span className="metric-label">Non-Breaking</span>
+                  <span className="metric-value success">{diffResult.non_breaking_count}</span>
                 </div>
               </div>
 
-              {fixResult.payload_validation && (
-                <div className={`validation-summary-box ${fixResult.payload_validation.is_valid ? 'valid' : 'invalid'}`}>
-                  <div className="validation-note">
-                    <strong>Note: </strong>
-                    {fixResult.payload_validation.notes}
-                  </div>
-                  {fixResult.payload_validation.validation_errors.length > 0 && (
-                    <ul className="validation-error-list">
-                      {fixResult.payload_validation.validation_errors.map((err, idx) => (
-                        <li key={idx}>⚠️ {err}</li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+              <div className="filter-pills">
+                <button
+                  type="button"
+                  className={`filter-pill ${changeFilter === 'all' ? 'active' : ''}`}
+                  onClick={() => setChangeFilter('all')}
+                >
+                  All ({diffResult.total_changes})
+                </button>
+                <button
+                  type="button"
+                  className={`filter-pill ${changeFilter === 'breaking' ? 'active' : ''}`}
+                  onClick={() => setChangeFilter('breaking')}
+                >
+                  Breaking Only ({diffResult.breaking_count})
+                </button>
+                <button
+                  type="button"
+                  className={`filter-pill ${changeFilter === 'non_breaking' ? 'active' : ''}`}
+                  onClick={() => setChangeFilter('non_breaking')}
+                >
+                  Non-Breaking ({diffResult.non_breaking_count})
+                </button>
+              </div>
 
-          {/* Detailed Compatibility & Fix Cards */}
-          <div className="changes-stack">
-            <h3 className="section-title" style={{ fontSize: '18px' }}>
-              Detailed Compatibility Analysis & Gemini Suggestions
-            </h3>
-
-            {fixResult.items.map((item) => {
-              const statusClass = item.compatibility_status.toLowerCase()
-              const fixClass = item.fix_status.toLowerCase()
-              return (
-                <div key={item.change_id} className={`change-card ${statusClass}`}>
-                  <div className="change-card-header">
-                    <div className="change-card-badges">
-                      <span className={`status-badge status-${statusClass}`}>
-                        {item.compatibility_status.replace('_', ' ')}
-                      </span>
-                      {item.fix_status !== 'NONE' && (
-                        <span className={`fix-badge fix-${fixClass}`}>
-                          {item.fix_status.replace(/_/g, ' ')}
+              <div className="change-list">
+                {filteredChanges.map((change) => {
+                  const isBreaking = change.category === 'BREAKING'
+                  return (
+                    <div
+                      key={change.id}
+                      className={`change-row ${isBreaking ? 'breaking' : 'compatible'}`}
+                    >
+                      <div className="change-row-top">
+                        <div className="change-tags">
+                          <span className={`badge ${isBreaking ? 'breaking' : 'compatible'}`}>
+                            {change.category}
+                          </span>
+                          <span className="badge">{change.change_type}</span>
+                          {change.method && <span className="badge amber">{change.method}</span>}
+                          <span className="endpoint-code">{change.path || change.location}</span>
+                        </div>
+                        <span className="editor-meta">
+                          {change.id} • {change.location}
                         </span>
-                      )}
-                      <span className="type-tag">{item.change_type}</span>
-                      {item.method && <span className="method-tag">{item.method}</span>}
-                      <span className="change-location">{item.location}</span>
-                    </div>
-                    <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                      {item.change_id}
-                    </span>
-                  </div>
-
-                  {/* Compatibility Reason */}
-                  <div className="change-description">
-                    <strong>Contract Impact: </strong>
-                    {item.compatibility_reason}
-                  </div>
-
-                  {/* Suspected Rename Banner */}
-                  {item.suspected_rename && (
-                    <div className="suspected-rename-box">
-                      <span className="rename-icon">🔍</span>
-                      <div>
-                        <strong>Rename Discovery: </strong>
-                        {item.suspected_rename}
                       </div>
-                    </div>
-                  )}
 
-                  {/* Gemini Explanation & Suggested Fix */}
-                  {item.gemini_explanation && (
-                    <div className="ai-fix-box">
-                      <div className="ai-fix-header">
-                        <span className="ai-fix-icon">🤖</span>
-                        <span className="ai-fix-title">Gemini Root-Cause & Fix Suggestion</span>
+                      <div style={{ fontSize: '13px', color: 'var(--text-primary)' }}>
+                        {change.description}
                       </div>
-                      <div className="ai-fix-body">
-                        <div><strong>Explanation: </strong>{item.gemini_explanation}</div>
-                        {item.suggested_fix && (
-                          <div style={{ marginTop: '6px' }}>
-                            <strong>Suggested Fix: </strong>{item.suggested_fix}
-                          </div>
-                        )}
-                        {item.missing_information && (
-                          <div className="missing-info-alert">
-                            <strong>Missing Information: </strong>{item.missing_information}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )}
 
-                  {/* Generated Transformations */}
-                  {item.suggested_transformations.length > 0 && (
-                    <div className="transformations-tag-list">
-                      <span className={`direction-pill ${item.is_response ? 'response' : 'request'}`}>
-                        {item.is_response ? '📥 RESPONSE (V2 → V1)' : '📤 REQUEST (V1 → V2)'}
-                      </span>
-                      <span style={{ fontSize: '12px', color: 'var(--text-muted)', fontWeight: 600 }}>
-                        Applied Action:
-                      </span>
-                      {item.suggested_transformations.map((t, idx) => (
-                        <span key={idx} className="transformation-action-pill">
-                          ⚡ {t.action}
-                          {t.from_field && t.to_field && `: ${t.from_field} → ${t.to_field}`}
-                          {t.from_field && t.to_fields && `: ${t.from_field} → [${t.to_fields.join(', ')}]`}
-                          {t.target_type && `: ${t.target_type}`}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        </section>
-      )}
-
-      {/* TAB 2: Diff Results Display (Structural Diff) */}
-      {activeStudioTab === 'diff' && diffResult && (
-        <section className="diff-results-card" id="diff-results-card">
-          {/* Verdict Banner */}
-          <div className={`verdict-banner ${diffResult.is_compatible ? 'compatible' : 'breaking'}`}>
-            <div className="verdict-info">
-              <span className={`verdict-badge ${diffResult.is_compatible ? 'compatible' : 'breaking'}`}>
-                {diffResult.is_compatible ? '100% Backward Compatible' : 'Breaking Changes Detected'}
-              </span>
-              <div className="verdict-message">{diffResult.summary_message}</div>
-              {(diffResult.v1_title || diffResult.v2_title) && (
-                <div className="verdict-spec-names">
-                  Comparing: {diffResult.v1_title || 'v1'} ({diffResult.v1_version || '1.0'}) &rarr;{' '}
-                  {diffResult.v2_title || 'v2'} ({diffResult.v2_version || '2.0'})
-                </div>
-              )}
-            </div>
-
-            <div className="results-stats-row">
-              <div className="stat-pill">
-                <span className="stat-num" style={{ color: '#38bdf8' }}>{diffResult.total_changes}</span>
-                <span className="stat-label">Total Changes</span>
-              </div>
-              <div className="stat-pill">
-                <span className="stat-num" style={{ color: '#f87171' }}>{diffResult.breaking_count}</span>
-                <span className="stat-label">Breaking</span>
-              </div>
-              <div className="stat-pill">
-                <span className="stat-num" style={{ color: '#34d399' }}>{diffResult.non_breaking_count}</span>
-                <span className="stat-label">Non-Breaking</span>
-              </div>
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={handleRunCompatibilityAndFixes}
-                disabled={isFixLoading || !specV1 || !specV2}
-              >
-                {isFixLoading ? 'Analyzing Compatibility...' : '🤖 Analyze Compatibility & Rules'}
-              </button>
-            </div>
-          </div>
-
-          {/* Filter Bar */}
-          <div className="filter-bar">
-            <button
-              className={`filter-tab ${changeFilter === 'all' ? 'active' : ''}`}
-              onClick={() => setChangeFilter('all')}
-            >
-              All Changes ({diffResult.total_changes})
-            </button>
-            <button
-              className={`filter-tab ${changeFilter === 'breaking' ? 'active' : ''}`}
-              onClick={() => setChangeFilter('breaking')}
-            >
-              Breaking Only ({diffResult.breaking_count})
-            </button>
-            <button
-              className={`filter-tab ${changeFilter === 'non_breaking' ? 'active' : ''}`}
-              onClick={() => setChangeFilter('non_breaking')}
-            >
-              Non-Breaking Only ({diffResult.non_breaking_count})
-            </button>
-          </div>
-
-          {/* Categorized Changes List */}
-          <div className="changes-stack">
-            {filteredChanges.length === 0 ? (
-              <div className="no-changes-msg">
-                No changes matching current filter.
-              </div>
-            ) : (
-              filteredChanges.map((change) => {
-                const isBreaking = change.category === 'BREAKING'
-                return (
-                  <div
-                    key={change.id}
-                    className={`change-card ${isBreaking ? 'breaking' : 'non_breaking'}`}
-                  >
-                    <div className="change-card-header">
-                      <div className="change-card-badges">
-                        <span className={`cat-badge ${isBreaking ? 'breaking' : 'non_breaking'}`}>
-                          {isBreaking ? 'BREAKING' : 'COMPATIBLE'}
-                        </span>
-                        <span className="type-tag">{change.change_type}</span>
-                        {change.method && (
-                          <span className="method-tag">{change.method}</span>
-                        )}
-                        <span className="change-location">{change.location}</span>
-                      </div>
-                      <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                        {change.id}
-                      </span>
-                    </div>
-
-                    <div className="change-description">{change.description}</div>
-
-                    {isBreaking && change.breaking_reason && (
-                      <div className="breaking-reason-box">
-                        <span className="breaking-reason-icon">⚠️</span>
-                        <div>
-                          <strong>Impact: </strong>
+                      {isBreaking && change.breaking_reason && (
+                        <div className="reason-box">
+                          <strong>Why it breaks compatibility: </strong>
                           {change.breaking_reason}
                         </div>
-                      </div>
-                    )}
-                  </div>
-                )
-              })
-            )}
-          </div>
+                      )}
+
+                      {(change.v1_value !== null && change.v1_value !== undefined) ||
+                      (change.v2_value !== null && change.v2_value !== undefined) ? (
+                        <div className="def-diff-grid">
+                          <div className="def-box">
+                            <span className="def-label">Old Definition (V1)</span>
+                            <pre className="def-pre">{formatDef(change.v1_value)}</pre>
+                          </div>
+                          <div className="def-box">
+                            <span className="def-label">New Definition (V2)</span>
+                            <pre className="def-pre">{formatDef(change.v2_value)}</pre>
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  )
+                })}
+              </div>
+            </>
+          )}
         </section>
       )}
 
-      {/* TAB 3: Rust & WebAssembly Adapter Studio (Milestone 4) */}
-      {activeStudioTab === 'adapter' && (
-        <section className="diff-results-card" id="adapter-studio-card">
-          {/* Header Banner */}
-          <div className="adapter-overview-banner">
-            <div className="adapter-overview-info">
-              <div className="adapter-title">
-                <span>🦀 Rust Adapter Synthesis & WebAssembly Compiler</span>
-                <span className="wasm-target-badge">{compileResult?.target || 'wasm32-wasip1'}</span>
-              </div>
-              <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-secondary)' }}>
-                Deterministic Rust code synthesized from validated compatibility mappings and compiled to native WebAssembly.
+      {/* SECTION 4: FIX SUGGESTIONS */}
+      {activeNav === 'fixes' && (
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h1 className="panel-title">Compatibility &amp; Fix Suggestions</h1>
+              <p className="panel-desc">
+                Concrete transformation rules generated by the compatibility reasoning engine for breaking contract differences.
               </p>
             </div>
-            <div className="adapter-actions-row">
-              <select
-                aria-label="Adapter Direction"
-                className="url-input"
-                style={{ width: 'auto', padding: '8px 12px', fontSize: '12px' }}
-                value={adapterDirection}
-                onChange={(e) => {
-                  const nextDir = e.target.value
-                  setAdapterDirection(nextDir)
-                  if (specV1 && specV2) handleGenerateAndCompileAdapter(nextDir)
-                }}
-              >
-                <option value="auto">Direction: Auto</option>
-                <option value="response">Response (V2 → V1 Client)</option>
-                <option value="request">Request (V1 → V2 Server)</option>
-              </select>
+            <div className="btn-row">
               <button
                 type="button"
-                className="btn-secondary"
-                onClick={() => handleGenerateAndCompileAdapter()}
-                disabled={isAdapterLoading || !specV1 || !specV2}
+                className="btn"
+                onClick={handleGenerateFixSuggestions}
+                disabled={isFixLoading || !specV1.trim() || !specV2.trim()}
               >
-                {isAdapterLoading ? 'Recompiling...' : '⚡ Recompile WASM Adapter'}
+                {isFixLoading ? 'Re-analyzing...' : 'Refresh Fix Suggestions'}
               </button>
-              {compileResult?.success && (
-                <a
-                  href={`http://127.0.0.1:8000/api/adapter/${adapterSpec?.adapter_id || 'adapter_user_service'}/wasm`}
-                  download
-                  className="btn-primary"
-                  style={{ background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)', textDecoration: 'none' }}
-                >
-                  ⬇ Download .wasm Module
-                </a>
-              )}
+              <button
+                type="button"
+                id="compile-wasm-from-fixes-btn"
+                className="btn btn-primary"
+                onClick={() => handleCompileWasmAdapter()}
+                disabled={isAdapterLoading || !specV1.trim() || !specV2.trim()}
+              >
+                {isAdapterLoading ? 'Compiling WASM...' : 'Generate & Compile WASM Adapter →'}
+              </button>
             </div>
           </div>
 
-          {/* Compilation Metrics Cards */}
-          <div className="adapter-metrics-grid">
-            <div className={`adapter-metric-card ${compileResult?.success ? 'success' : ''}`}>
-              <span className="adapter-metric-label">Compilation Status</span>
-              <span className={`adapter-metric-value ${compileResult?.success ? 'success' : ''}`}>
-                {isAdapterLoading ? 'COMPILING...' : compileResult?.success ? 'COMPILED' : compileResult ? 'FAILED' : 'READY'}
-              </span>
-            </div>
+          {fixError && <div className="alert error">{fixError}</div>}
+          {adapterError && <div className="alert error">{adapterError}</div>}
 
-            <div className="adapter-metric-card">
-              <span className="adapter-metric-label">Target Architecture</span>
-              <span className="adapter-metric-value highlight">
-                {compileResult?.target || 'wasm32-wasip1'}
-              </span>
+          {!fixResult ? (
+            <div className="empty-box">
+              <span>No compatibility suggestions generated yet.</span>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={handleGenerateFixSuggestions}
+                disabled={isFixLoading || !specV1.trim() || !specV2.trim()}
+              >
+                {isFixLoading ? 'Analyzing...' : 'Generate Compatibility Suggestions'}
+              </button>
             </div>
+          ) : (
+            <>
+              <div className="metrics-strip">
+                <div className="metric-box">
+                  <span className="metric-label">Engine Provider</span>
+                  <span className="metric-value amber" style={{ fontSize: '13px' }}>
+                    {fixResult.ai_provider}
+                  </span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Compatible</span>
+                  <span className="metric-value success">{fixResult.compatible_count}</span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Potentially Breaking</span>
+                  <span className="metric-value amber">{fixResult.potentially_breaking_count}</span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Incompatible</span>
+                  <span className="metric-value danger">{fixResult.incompatible_count}</span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Fixes Ready</span>
+                  <span className="metric-value success">
+                    {fixResult.fixes_validated_count + fixResult.fixes_generated_count}
+                  </span>
+                </div>
+              </div>
 
-            <div className="adapter-metric-card">
-              <span className="adapter-metric-label">Module Binary Size</span>
-              <span className="adapter-metric-value">
-                {compileResult?.wasm_size_bytes
-                  ? `${(compileResult.wasm_size_bytes / 1024).toFixed(1)} KB`
-                  : '—'}
-              </span>
-            </div>
-
-            <div className="adapter-metric-card">
-              <span className="adapter-metric-label">Cargo Build Time</span>
-              <span className="adapter-metric-value">
-                {compileResult?.build_duration_ms
-                  ? `${compileResult.build_duration_ms} ms`
-                  : '—'}
-              </span>
-            </div>
-
-            <div className="adapter-metric-card">
-              <span className="adapter-metric-label">Validated Rules</span>
-              <span className="adapter-metric-value highlight">
-                {adapterSpec?.rules?.length || 0}
-              </span>
-            </div>
-          </div>
-
-          {/* Section 1: Approved Transformation Rules */}
-          {adapterSpec && adapterSpec.rules.length > 0 && (
-            <div style={{ marginBottom: '28px' }}>
-              <h3 className="section-title" style={{ fontSize: '18px', marginBottom: '12px' }}>
-                📋 Approved Transformation Mappings (Adapter Specification)
-              </h3>
-              <div className="rules-table-container">
-                <table className="rules-table">
+              <div className="table-wrap">
+                <table className="data-table">
                   <thead>
                     <tr>
-                      <th>Rule ID</th>
-                      <th>Action</th>
-                      <th>Direction</th>
-                      <th>Field Mapping</th>
-                      <th>Description</th>
-                      <th>Status</th>
+                      <th>Change &amp; Location</th>
+                      <th>Old Field(s)</th>
+                      <th>New Field(s)</th>
+                      <th>Transformation Logic</th>
+                      <th>Status &amp; Reasoning</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {adapterSpec.rules.map((rule) => (
-                      <tr key={rule.rule_id}>
-                        <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{rule.rule_id}</td>
-                        <td>
-                          <span className="rule-action-badge">{rule.action}</span>
-                        </td>
-                        <td style={{ textTransform: 'uppercase', fontSize: '11px', color: 'var(--text-muted)' }}>
-                          {rule.direction}
-                        </td>
-                        <td style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}>
-                          {rule.from_field && rule.to_field && (
-                            <span>{rule.from_field} &rarr; <strong style={{ color: '#38bdf8' }}>{rule.to_field}</strong></span>
-                          )}
-                          {rule.from_field && rule.to_fields && (
-                            <span>{rule.from_field} &rarr; <strong style={{ color: '#38bdf8' }}>[{rule.to_fields.join(', ')}]</strong></span>
-                          )}
-                          {rule.from_fields && rule.to_field && (
-                            <span>[{rule.from_fields.join(', ')}] &rarr; <strong style={{ color: '#38bdf8' }}>{rule.to_field}</strong></span>
-                          )}
-                          {rule.target_type && (
-                            <span style={{ color: '#fb923c' }}> ({rule.target_type})</span>
-                          )}
-                          {rule.action === 'set_default' && (
-                            <span>Set <strong style={{ color: '#38bdf8' }}>{rule.to_field}</strong> = &quot;{rule.default_value}&quot;</span>
-                          )}
-                        </td>
-                        <td>{rule.description}</td>
-                        <td>
-                          <span className="safety-badge validated">
-                            ✓ {rule.validation_status}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                    {fixResult.items.map((item) => {
+                      const rules = item.suggested_transformations || []
+                      const oldFieldText =
+                        rules.length > 0
+                          ? rules
+                              .map((r) =>
+                                r.from_fields ? r.from_fields.join(', ') : r.from_field || '—',
+                              )
+                              .join(' | ')
+                          : '—'
+                      const newFieldText =
+                        rules.length > 0
+                          ? rules
+                              .map((r) => (r.to_fields ? r.to_fields.join(', ') : r.to_field || '—'))
+                              .join(' | ')
+                          : '—'
+                      const logicText =
+                        rules.length > 0
+                          ? rules.map((r) => formatTransformationLogic(r)).join('; ')
+                          : item.suggested_fix || 'Manual review / no automated rule'
+
+                      const statusLower = item.compatibility_status.toLowerCase()
+                      return (
+                        <tr key={item.change_id}>
+                          <td>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                              <span className={`badge ${statusLower}`}>{item.compatibility_status}</span>
+                              <span className="endpoint-code">
+                                {item.method ? `${item.method} ` : ''}
+                                {item.path || item.location}
+                              </span>
+                              <span className="editor-meta">{item.change_type}</span>
+                            </div>
+                          </td>
+                          <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-primary)' }}>
+                            {oldFieldText}
+                          </td>
+                          <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent-amber-bright)' }}>
+                            {newFieldText}
+                          </td>
+                          <td style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}>
+                            {logicText}
+                          </td>
+                          <td>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                              <span
+                                className={`badge ${
+                                  item.fix_status === 'FIX_VALIDATED' || item.fix_status === 'FIX_GENERATED'
+                                    ? 'validated'
+                                    : item.fix_status === 'MANUAL_INTERVENTION_REQUIRED'
+                                    ? 'fail'
+                                    : ''
+                                }`}
+                              >
+                                {item.fix_status}
+                              </span>
+                              <span style={{ fontSize: '12px' }}>
+                                {item.gemini_explanation || item.compatibility_reason}
+                              </span>
+                              {item.suspected_rename && (
+                                <span style={{ fontSize: '11.5px', color: 'var(--accent-amber-bright)' }}>
+                                  Rename match: {item.suspected_rename}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })}
                   </tbody>
                 </table>
               </div>
-            </div>
-          )}
-
-          {/* Section 1.5 (Step 5): Live Contract Verification Proof */}
-          <div className="contract-proof-card" id="contract-proof-card">
-            <div className="wasm-runner-header" style={{ marginBottom: 0 }}>
-              <div>
-                <div className="wasm-runner-title">
-                  <span>✅ Adapter Contract Verification (Live WASM Proof)</span>
-                </div>
-                <p style={{ margin: '4px 0 0 0', fontSize: '13px', color: 'var(--text-secondary)' }}>
-                  Fetches real payloads from running V1 &amp; V2 services via backend, executes the compiled <code>.wasm</code> binary in Wasmtime, and verifies exact parity with the legacy V1 contract.
-                </p>
-              </div>
-              <button
-                id="verify-wasm-contract-btn"
-                type="button"
-                className="btn-primary"
-                style={{ background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)', borderColor: 'rgba(52, 211, 153, 0.4)' }}
-                onClick={() => handleVerifyAdapterContract()}
-                disabled={isVerifying || !compileResult?.success}
-              >
-                {isVerifying ? 'Verifying in Wasmtime...' : '✅ Verify Adapter Against V1 Contract'}
-              </button>
-            </div>
-
-            <div className="contract-proof-controls">
-              <div>
-                <span className="wasm-runner-label">V1 Expected Endpoint Path</span>
-                <input
-                  type="text"
-                  className="url-input"
-                  value={v1SampleEndpoint}
-                  onChange={(e) => setV1SampleEndpoint(e.target.value)}
-                  placeholder="/api/v1/orders/101"
-                />
-              </div>
-              <div>
-                <span className="wasm-runner-label">V2 Source Endpoint Path</span>
-                <input
-                  type="text"
-                  className="url-input"
-                  value={v2SampleEndpoint}
-                  onChange={(e) => setV2SampleEndpoint(e.target.value)}
-                  placeholder="/api/v2/orders/101"
-                />
-              </div>
-            </div>
-
-            {verifyError && (
-              <div className="diff-error-banner">
-                <span>⚠️</span>
-                <div>{verifyError}</div>
-              </div>
-            )}
-
-            {verifyResult && (
-              <>
-                <div className={`verify-verdict-banner ${verifyResult.passed ? 'pass' : 'fail'}`}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-                    <span className={`verify-verdict-badge ${verifyResult.passed ? 'pass' : 'fail'}`}>
-                      {verifyResult.passed ? 'PASS' : 'FAIL'}
-                    </span>
-                    <strong>
-                      {verifyResult.passed
-                        ? 'Compiled WASM adapter output matches the Legacy V1 contract 100%.'
-                        : 'WASM output did not match the expected Legacy V1 contract.'}
-                    </strong>
-                  </div>
-                  <span className="wasm-exec-time-pill">
-                    ⚡ Wasmtime Latency: {verifyResult.execution_time_ms.toFixed(2)} ms
-                  </span>
-                </div>
-
-                {verifyResult.differences && verifyResult.differences.length > 0 && (
-                  <ul className="validation-error-list">
-                    {verifyResult.differences.map((diffMsg, idx) => (
-                      <li key={idx}>⚠️ {diffMsg}</li>
-                    ))}
-                  </ul>
-                )}
-
-                <div className="contract-proof-grid">
-                  <div className="wasm-runner-col">
-                    <span className="wasm-runner-label">Modern V2 Response (WASM Input)</span>
-                    <pre className="payload-pre" style={{ margin: 0, height: '180px' }}>
-                      {JSON.stringify(verifyResult.v2_input, null, 2)}
-                    </pre>
-                  </div>
-                  <div className="wasm-runner-col">
-                    <span className="wasm-runner-label">Actual Compiled WASM Output</span>
-                    <pre className="wasm-output-pre" style={{ height: '180px' }}>
-                      {JSON.stringify(verifyResult.wasm_output, null, 2)}
-                    </pre>
-                  </div>
-                  <div className="wasm-runner-col">
-                    <span className="wasm-runner-label">Expected Legacy V1 Contract</span>
-                    <pre className="payload-pre" style={{ margin: 0, height: '180px', borderColor: 'rgba(56, 189, 248, 0.35)' }}>
-                      {JSON.stringify(verifyResult.expected_v1, null, 2)}
-                    </pre>
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
-
-          {/* Section 2: Interactive WebAssembly Live Execution */}
-          <div className="wasm-runner-card">
-            <div className="wasm-runner-header">
-              <div className="wasm-runner-title">
-                <span>⚡ Live WebAssembly Payload Execution (Wasmtime)</span>
-              </div>
-              {wasmExecTime !== null && (
-                <span className="wasm-exec-time-pill">
-                  ⚡ WASM Latency: {wasmExecTime.toFixed(2)} ms
-                </span>
-              )}
-            </div>
-            <p style={{ margin: '0 0 16px 0', fontSize: '13px', color: 'var(--text-secondary)' }}>
-              Test real transformation in the compiled WebAssembly module. Payloads pass through WASI stdin and the converted JSON returns via stdout.
-            </p>
-
-            {wasmExecError && (
-              <div className="diff-error-banner" style={{ marginBottom: '16px' }}>
-                <span>⚠️</span>
-                <div>{wasmExecError}</div>
-              </div>
-            )}
-
-            <div className="wasm-runner-grid">
-              <div className="wasm-runner-col">
-                <span className="wasm-runner-label">Legacy Client Request (v1 JSON)</span>
-                <textarea
-                  className="wasm-payload-textarea"
-                  value={wasmInputPayload}
-                  onChange={(e) => setWasmInputPayload(e.target.value)}
-                  placeholder='{"full_name": "Alan Turing", "age": 41}'
-                />
-              </div>
-
-              <div className="wasm-arrow-col">
-                <button
-                  type="button"
-                  className="wasm-exec-btn"
-                  onClick={handleExecuteWasmAdapter}
-                  disabled={isWasmExecuting || !compileResult?.success}
-                >
-                  {isWasmExecuting ? 'Running...' : '▶ Execute in WASM'}
-                </button>
-                <span style={{ fontSize: '11px', color: 'var(--text-muted)', textAlign: 'center' }}>
-                  Wasmtime WASI
-                </span>
-              </div>
-
-              <div className="wasm-runner-col">
-                <span className="wasm-runner-label">Transformed v2 Payload (WASM Output)</span>
-                {wasmOutputPayload ? (
-                  <pre className="wasm-output-pre">
-                    {JSON.stringify(wasmOutputPayload, null, 2)}
-                  </pre>
-                ) : (
-                  <div className="wasm-output-empty">
-                    <span>Click &quot;Execute in WASM&quot; to transform payload via WebAssembly module</span>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Section 3: Generated Rust Source Code */}
-          {rustSource && (
-            <div className="rust-inspector-container">
-              <div className="rust-inspector-header">
-                <div className="rust-inspector-title">
-                  <span>🦀 Synthesized Rust Source Code (src/main.rs)</span>
-                  <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                    serde_json • Safe Type Coercion • WASI stdio
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  style={{ padding: '6px 12px', fontSize: '12px' }}
-                  onClick={copyRustToClipboard}
-                >
-                  {copiedRust ? '✓ Copied!' : '📋 Copy Source'}
-                </button>
-              </div>
-              <pre className="rust-code-pre">
-                <code>{rustSource}</code>
-              </pre>
-            </div>
-          )}
-
-          {/* Section 4: Cargo Build Diagnostics */}
-          {compileResult?.cargo_logs && (
-            <details className="cargo-logs-container">
-              <summary className="cargo-logs-summary">
-                ⚙️ View Cargo Compiler Logs & Build Diagnostics
-              </summary>
-              <pre className="cargo-logs-pre">
-                {compileResult.cargo_logs}
-              </pre>
-            </details>
+            </>
           )}
         </section>
       )}
 
-      {/* Architectural Pipeline Milestones */}
-      <section className="section-title-wrap">
-        <h2 className="section-title">System Pipeline & Architecture</h2>
-        <p className="section-subtitle">
-          Logical execution workflow for autonomous API breaking change reconciliation
-        </p>
-
-        <div className="pipeline-grid">
-          <div className="pipeline-card">
-            <span className="pipeline-step-badge step-active">Milestone 1 • Complete</span>
-            <h3>Core Baseline & Health</h3>
-            <p>
-              FastAPI backend running on port 8000 with Pydantic validation, CORS middleware, and React Vite frontend.
-            </p>
-          </div>
-
-          <div className="pipeline-card">
-            <span className="pipeline-step-badge step-active">Milestone 2 • Complete</span>
-            <h3>OpenAPI Diff Engine</h3>
-            <p>
-              Deterministic structural comparison of OpenAPI JSON/YAML specs detecting breaking vs compatible contract shifts.
-            </p>
-          </div>
-
-          <div className="pipeline-card">
-            <span className="pipeline-step-badge step-active">Milestone 3 • Complete</span>
-            <h3>Gemini Compatibility & Fix Reasoner</h3>
-            <p>
-              AI-driven reasoning to infer suspected renames, evaluate backward compatibility, generate safe transformations, and validate payloads.
-            </p>
-          </div>
-
-          <div className="pipeline-card">
-            <span className="pipeline-step-badge step-active">Milestone 4 • Complete</span>
-            <h3>Wasm Adapter & Compilation</h3>
-            <p>
-              Compiles synthesized Rust adapters into wasm32-wasip1 WebAssembly modules with real-time Wasmtime execution.
-            </p>
-          </div>
-
-          <div className="pipeline-card">
-            <span className="pipeline-step-badge step-upcoming">Milestone 5 • Planned</span>
-            <h3>Runtime Compatibility Proxy</h3>
-            <p>
-              Transparent reverse proxy applying WebAssembly adapters dynamically to mediate live API traffic.
-            </p>
-          </div>
-        </div>
-      </section>
-
-      {/* Live Endpoints & Quick Links */}
-      <section className="endpoints-card">
-        <h3 className="section-title" style={{ fontSize: '20px' }}>Backend API Quick Links</h3>
-        <div className="endpoint-list">
-          <div className="endpoint-row">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span className="endpoint-badge" style={{ background: 'rgba(56, 189, 248, 0.2)', color: '#7dd3fc' }}>POST</span>
-              <span className="endpoint-path">/api/discover</span>
+      {/* SECTION 5: WASM ADAPTER */}
+      {activeNav === 'adapter' && (
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h1 className="panel-title">Rust Source &amp; WebAssembly Adapter</h1>
+              <p className="panel-desc">
+                Generates deterministic Rust code (`serde_json` + WASI stdio) from compatibility rules and compiles it to `wasm32-wasip1`.
+              </p>
             </div>
-            <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-              Discovers and validates live OpenAPI specs and metadata from running API base URLs
-            </span>
-          </div>
-
-          <div className="endpoint-row">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span className="endpoint-badge" style={{ background: 'rgba(56, 189, 248, 0.2)', color: '#7dd3fc' }}>POST</span>
-              <span className="endpoint-path">/api/diff/live</span>
+            <div className="btn-row">
+              <select
+                aria-label="Adapter Direction"
+                className="select-input"
+                style={{ width: 'auto' }}
+                value={adapterDirection}
+                onChange={(e) => setAdapterDirection(e.target.value)}
+              >
+                <option value="auto">Direction: Auto</option>
+                <option value="request">Request (V1 &rarr; V2)</option>
+                <option value="response">Response (V2 &rarr; V1)</option>
+              </select>
+              <button
+                type="button"
+                id="compile-wasm-btn"
+                className="btn btn-primary"
+                onClick={() => handleCompileWasmAdapter()}
+                disabled={isAdapterLoading || !specV1.trim() || !specV2.trim()}
+              >
+                {isAdapterLoading ? 'Compiling Rust → WASM...' : 'Generate & Compile WASM'}
+              </button>
+              {compileResult?.success && (
+                <>
+                  <a
+                    href={`http://127.0.0.1:8000/api/adapter/${adapterSpec?.adapter_id || 'adapter_user_service'}/wasm`}
+                    download
+                    className="btn"
+                  >
+                    Download .wasm
+                  </a>
+                  <button
+                    type="button"
+                    className="btn btn-success"
+                    onClick={() => setActiveNav('execute')}
+                  >
+                    Execute &amp; Verify &rarr;
+                  </button>
+                </>
+              )}
             </div>
-            <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-              Compares two live running APIs via OpenAPI discovery and structural diff engine
-            </span>
           </div>
 
-          <div className="endpoint-row">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span className="endpoint-badge" style={{ background: 'rgba(16, 185, 129, 0.2)', color: '#34d399' }}>POST</span>
-              <span className="endpoint-path">/api/adapter/verify</span>
+          {adapterError && <div className="alert error">{adapterError}</div>}
+
+          {!adapterSpec && !compileResult ? (
+            <div className="empty-box">
+              <span>No adapter generated yet. Click Generate &amp; Compile WASM to build the `.wasm` binary.</span>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => handleCompileWasmAdapter()}
+                disabled={isAdapterLoading || !specV1.trim() || !specV2.trim()}
+              >
+                {isAdapterLoading ? 'Compiling...' : 'Generate & Compile WASM'}
+              </button>
             </div>
-            <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-              Verifies compiled WASM adapter output against live V1 &amp; V2 contract payloads
-            </span>
-          </div>
+          ) : (
+            <>
+              <div className="metrics-strip">
+                <div className="metric-box">
+                  <span className="metric-label">Status</span>
+                  <span
+                    className={`metric-value ${
+                      compileResult?.success ? 'success' : compileResult ? 'danger' : 'amber'
+                    }`}
+                  >
+                    {compileResult?.success ? 'COMPILED' : compileResult ? 'FAILED' : 'PENDING'}
+                  </span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Adapter ID</span>
+                  <span className="metric-value" style={{ fontSize: '13px' }}>
+                    {adapterSpec?.adapter_id || '—'}
+                  </span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Target</span>
+                  <span className="metric-value amber" style={{ fontSize: '13px' }}>
+                    {compileResult?.target || 'wasm32-wasip1'}
+                  </span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Binary Size</span>
+                  <span className="metric-value">
+                    {compileResult?.wasm_size_bytes
+                      ? `${(compileResult.wasm_size_bytes / 1024).toFixed(1)} KB`
+                      : '—'}
+                  </span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Build Duration</span>
+                  <span className="metric-value">
+                    {compileResult?.build_duration_ms ? `${compileResult.build_duration_ms} ms` : '—'}
+                  </span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Rules Compiled</span>
+                  <span className="metric-value amber">{adapterSpec?.rules?.length || 0}</span>
+                </div>
+              </div>
 
-          <div className="endpoint-row">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span className="endpoint-badge" style={{ background: 'rgba(234, 88, 12, 0.2)', color: '#fb923c' }}>POST</span>
-              <span className="endpoint-path">/api/adapter/compile</span>
+              {adapterSpec?.rules?.length > 0 && (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Rule</th>
+                        <th>Action</th>
+                        <th>Direction</th>
+                        <th>Mapping</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {adapterSpec.rules.map((r) => (
+                        <tr key={r.rule_id}>
+                          <td style={{ fontFamily: 'var(--font-mono)' }}>{r.rule_id}</td>
+                          <td>
+                            <span className="badge amber">{r.action}</span>
+                          </td>
+                          <td style={{ fontFamily: 'var(--font-mono)' }}>{r.direction}</td>
+                          <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-primary)' }}>
+                            {formatTransformationLogic(r)}
+                          </td>
+                          <td>
+                            <span className="badge validated">{r.validation_status}</span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {rustSource && (
+                <div className="editor-pane">
+                  <div className="editor-header">
+                    <span className="editor-title">Synthesized Rust Source (`src/main.rs`)</span>
+                    <button type="button" className="btn btn-sm" onClick={copyRustSource}>
+                      {copiedRust ? 'Copied' : 'Copy Source'}
+                    </button>
+                  </div>
+                  <pre className="code-block" style={{ border: 'none', borderRadius: 0 }}>
+                    <code>{rustSource}</code>
+                  </pre>
+                </div>
+              )}
+
+              {compileResult?.cargo_logs && (
+                <details className="sub-surface">
+                  <summary style={{ cursor: 'pointer', fontSize: '12.5px', fontWeight: 600 }}>
+                    Cargo Build Logs
+                  </summary>
+                  <pre className="code-block">{compileResult.cargo_logs}</pre>
+                </details>
+              )}
+            </>
+          )}
+        </section>
+      )}
+
+      {/* SECTION 6: EXECUTION & VERIFICATION */}
+      {activeNav === 'execute' && (
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h1 className="panel-title">WASM Execution &amp; Contract Verification</h1>
+              <p className="panel-desc">
+                Runs the compiled `.wasm` module via Wasmtime on a sample JSON payload and validates output against the target API contract.
+              </p>
             </div>
-            <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-              Compiles synthesized Rust adapter into a real wasm32-wasip1 WebAssembly module
-            </span>
-          </div>
-
-          <div className="endpoint-row">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span className="endpoint-badge" style={{ background: 'rgba(16, 185, 129, 0.2)', color: '#34d399' }}>POST</span>
-              <span className="endpoint-path">/api/adapter/execute</span>
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn"
+                onClick={handleExecuteOnly}
+                disabled={isExecuting || isVerifying || !compileResult?.success}
+              >
+                {isExecuting ? 'Executing...' : 'Execute WASM Only'}
+              </button>
+              <button
+                type="button"
+                id="execute-verify-btn"
+                className="btn btn-primary"
+                onClick={handleExecuteAndVerify}
+                disabled={isVerifying || isExecuting || !compileResult?.success}
+              >
+                {isVerifying ? 'Executing & Verifying...' : 'Execute & Verify Contract'}
+              </button>
             </div>
-            <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-              Executes compiled WASM module with sample JSON payload via Wasmtime
-            </span>
           </div>
 
-          <div className="endpoint-row">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span className="endpoint-badge" style={{ background: 'rgba(99, 102, 241, 0.2)', color: '#a5b4fc' }}>POST</span>
-              <span className="endpoint-path">/api/analyze-fixes</span>
+          {!compileResult?.success && (
+            <div className="alert warn">
+              <span>No compiled WASM module is ready yet. Compile the adapter first so Wasmtime can execute it.</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => setActiveNav('adapter')}
+              >
+                Go to WASM Adapter
+              </button>
             </div>
-            <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-              Gemini compatibility reasoning, payload transformations & schema validation
-            </span>
-          </div>
+          )}
 
-          <div className="endpoint-row">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span className="endpoint-badge">POST</span>
-              <span className="endpoint-path">/api/diff</span>
+          {execError && <div className="alert error">{execError}</div>}
+
+          <div className="grid-3">
+            <div className="field-group">
+              <label className="field-label" htmlFor="verify-path-input">
+                Target Endpoint Path
+              </label>
+              <input
+                id="verify-path-input"
+                type="text"
+                className="text-input mono"
+                value={verifyPath}
+                onChange={(e) => setVerifyPath(e.target.value)}
+                placeholder="/users"
+              />
             </div>
-            <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-              Deterministic structural OpenAPI comparator
-            </span>
-          </div>
-
-          <div className="endpoint-row">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span className="endpoint-badge">GET</span>
-              <span className="endpoint-path">/api/samples</span>
+            <div className="field-group">
+              <label className="field-label" htmlFor="verify-method-select">
+                HTTP Method
+              </label>
+              <select
+                id="verify-method-select"
+                className="select-input"
+                value={verifyMethod}
+                onChange={(e) => setVerifyMethod(e.target.value)}
+              >
+                <option value="POST">POST</option>
+                <option value="PUT">PUT</option>
+                <option value="PATCH">PATCH</option>
+                <option value="GET">GET</option>
+              </select>
             </div>
-            <a
-              href="http://127.0.0.1:8000/api/samples"
-              target="_blank"
-              rel="noreferrer"
-              className="endpoint-action"
-            >
-              Open Samples JSON &rarr;
-            </a>
-          </div>
-
-          <div className="endpoint-row">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span className="endpoint-badge">DOCS</span>
-              <span className="endpoint-path">/docs</span>
+            <div className="field-group">
+              <span className="field-label">Active Compiled Adapter</span>
+              <div className="text-input mono" style={{ color: 'var(--accent-amber-bright)' }}>
+                {adapterSpec?.adapter_id || 'None compiled'} ({activeDirResolved || 'auto'})
+              </div>
             </div>
-            <a
-              href="http://127.0.0.1:8000/docs"
-              target="_blank"
-              rel="noreferrer"
-              className="endpoint-action"
-            >
-              Interactive Swagger UI &rarr;
-            </a>
           </div>
-        </div>
-      </section>
 
-      {/* Footer */}
-      <footer className="app-footer">
-        <p>APIBridge AI • B.Tech CSE AI/ML Project</p>
-        <div className="tech-tags">
-          <span className="tech-tag">Python 3.10</span>
-          <span className="tech-tag">FastAPI</span>
-          <span className="tech-tag">Pydantic v2</span>
-          <span className="tech-tag">OpenAPI 3.x Diff</span>
-          <span className="tech-tag">React 19</span>
-          <span className="tech-tag">Vite</span>
-        </div>
-      </footer>
+          {/* Input Payload + Optional Expected Fixture */}
+          <div className="grid-2">
+            <div className="editor-pane">
+              <div className="editor-header">
+                <span className="editor-title">Original Sample Input JSON</span>
+                <span className="editor-meta">Passed to WASI stdin</span>
+              </div>
+              <textarea
+                aria-label="WASM Input JSON Payload"
+                className="code-textarea compact"
+                style={{ minHeight: '210px' }}
+                value={wasmInputPayload}
+                onChange={(e) => setWasmInputPayload(e.target.value)}
+                placeholder='{"full_name": "Alan Turing", "email": "alan@example.com", "age": 41}'
+              />
+            </div>
+
+            <div className="editor-pane">
+              <div className="editor-header">
+                <span className="editor-title">Transformed Output JSON (Actual WASM Output)</span>
+                <span className="editor-meta">
+                  {execResult ? `Wasmtime: ${Number(execResult.latencyMs).toFixed(2)} ms` : 'Awaiting execution'}
+                </span>
+              </div>
+              <pre className="code-block" style={{ border: 'none', minHeight: '210px', borderRadius: 0 }}>
+                {execResult?.output
+                  ? JSON.stringify(execResult.output, null, 2)
+                  : '// Click "Execute & Verify Contract" to transform payload in Wasmtime'}
+              </pre>
+            </div>
+          </div>
+
+          <details className="sub-surface">
+            <summary style={{ cursor: 'pointer', fontSize: '12.5px', fontWeight: 600 }}>
+              Optional: Expected Target Output JSON Fixture (leave empty to verify automatically against Target OpenAPI Schema)
+            </summary>
+            <textarea
+              aria-label="Expected Target Output JSON"
+              className="code-textarea compact"
+              value={expectedOutputText}
+              onChange={(e) => setExpectedOutputText(e.target.value)}
+              placeholder='Optional exact JSON expectation (e.g. {"first_name": "Alan", "last_name": "Turing", "email": "alan@example.com", "age": 41})'
+            />
+          </details>
+
+          {verifyResult && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div className={`verdict-box ${verifyResult.passed ? 'pass' : 'fail'}`}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                  <span className={`verdict-stamp ${verifyResult.passed ? 'pass' : 'fail'}`}>
+                    {verifyResult.passed ? 'PASS' : 'FAIL'}
+                  </span>
+                  <span style={{ fontSize: '13.5px', fontWeight: 600 }}>
+                    {verifyResult.passed
+                      ? 'Transformed WASM output conforms to the target API contract.'
+                      : 'Transformed WASM output failed target API contract verification.'}
+                  </span>
+                </div>
+                <span className="badge amber">
+                  Wasmtime: {Number(verifyResult.execution_time_ms).toFixed(2)} ms
+                </span>
+              </div>
+
+              {verifyResult.verification_notes && (
+                <div style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>
+                  {verifyResult.verification_notes}
+                </div>
+              )}
+
+              {verifyResult.differences && verifyResult.differences.length > 0 && (
+                <div className="alert error" style={{ flexDirection: 'column', gap: '6px' }}>
+                  <strong>Contract Mismatches:</strong>
+                  <ul style={{ paddingLeft: '18px' }}>
+                    {verifyResult.differences.map((msg, idx) => (
+                      <li key={idx}>{msg}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   )
 }

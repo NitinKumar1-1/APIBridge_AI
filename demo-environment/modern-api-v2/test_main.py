@@ -116,3 +116,4 @@ def test_create_order_invalid_payload_returns_422(invalid_payload):
     """Verify invalid or legacy V1 payloads sent to POST /api/v2/orders return HTTP 422."""
     response = client.post("/api/v2/orders", json=invalid_payload)
     assert response.status_code == 422
+

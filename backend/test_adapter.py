@@ -435,4 +435,69 @@ def test_adapter_verify_endpoint_pass_and_fail():
     assert any("total" in d for d in fail_data["differences"])
 
 
+def test_adapter_verify_against_target_openapi_spec():
+    """Verify POST /api/adapter/verify validates real WASM output against a target OpenAPI spec."""
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+    from main import app
+
+    client = TestClient(app)
+    samples_dir = Path(__file__).parent / "samples"
+    v2_spec_raw = (samples_dir / "v2_user_service.yaml").read_text(encoding="utf-8")
+
+    spec = AdapterSpec(
+        adapter_id="test_adapter_user",
+        source_api="1.0.0",
+        target_api="2.0.0",
+        rules=[
+            AdapterRuleSpec(
+                rule_id="R-SPLIT",
+                action="split_string",
+                direction="request",
+                from_field="full_name",
+                to_fields=["first_name", "last_name"],
+                delimiter=" ",
+                description="Split full_name into first_name and last_name",
+            )
+        ],
+    )
+    comp = client.post("/api/adapter/compile", json={"adapter_spec": spec.model_dump()})
+    assert comp.status_code == 200 and comp.json()["success"] is True
+
+    # Valid V1 payload transforms to satisfy V2 CreateUserRequest (requires last_name & email)
+    pass_resp = client.post(
+        "/api/adapter/verify",
+        json={
+            "adapter_id": spec.adapter_id,
+            "input_payload": {"full_name": "Alan Turing", "email": "alan@example.com", "age": 41},
+            "target_spec": v2_spec_raw,
+            "target_path": "/users",
+            "target_method": "POST",
+            "direction": "request",
+        },
+    )
+    assert pass_resp.status_code == 200
+    pass_data = pass_resp.json()
+    assert pass_data["passed"] is True
+    assert pass_data["differences"] == []
+    assert pass_data["wasm_output"]["last_name"] == "Turing"
+
+    # Missing required email must FAIL schema verification
+    fail_resp = client.post(
+        "/api/adapter/verify",
+        json={
+            "adapter_id": spec.adapter_id,
+            "input_payload": {"full_name": "Alan Turing"},
+            "target_spec": v2_spec_raw,
+            "target_path": "/users",
+            "target_method": "POST",
+            "direction": "request",
+        },
+    )
+    assert fail_resp.status_code == 200
+    fail_data = fail_resp.json()
+    assert fail_data["passed"] is False
+    assert any("email" in d for d in fail_data["differences"])
+
+
 

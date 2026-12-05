@@ -29,6 +29,7 @@ from compatibility import (
     AnalyzeFixesRequest,
     CompatibilityAnalysisResponse,
     analyze_and_generate_fixes,
+    validate_payload_against_schema,
 )
 from adapter_compiler import (
     AdapterRuleSpec,
@@ -249,8 +250,13 @@ class BuildSpecRequest(BaseModel):
 
 class WasmVerifyRequest(BaseModel):
     adapter_id: str
+    input_payload: Optional[Dict[str, Any]] = None
     v2_payload: Optional[Dict[str, Any]] = None
     expected_v1_payload: Optional[Dict[str, Any]] = None
+    target_spec: Optional[str] = None
+    target_path: Optional[str] = None
+    target_method: Optional[str] = "POST"
+    direction: Optional[str] = None
     v1_base_url: Optional[str] = None
     v1_endpoint_path: Optional[str] = "/api/v1/orders/101"
     v2_base_url: Optional[str] = None
@@ -266,6 +272,7 @@ class WasmVerifyResponse(BaseModel):
     differences: List[str] = []
     execution_time_ms: float = 0.0
     error_message: Optional[str] = None
+    verification_notes: Optional[str] = None
 
 
 class AdapterStatusResponse(BaseModel):
@@ -367,14 +374,69 @@ async def execute_adapter(payload: WasmExecuteRequest) -> WasmExecuteResponse:
         raise HTTPException(status_code=500, detail=f"WASM adapter runtime execution error: {str(exc)}")
 
 
+def _extract_target_contract_schema(
+    raw_spec: str,
+    target_path: Optional[str],
+    target_method: Optional[str],
+    direction: Optional[str],
+) -> Dict[str, Any]:
+    """Extracts the request or response JSON schema from an OpenAPI spec for contract verification."""
+    doc = diff_engine.resolve_references(diff_engine.parse_and_validate(raw_spec, "Target Spec"))
+    paths = doc.get("paths", {}) or {}
+    method_key = (target_method or ("get" if direction == "response" else "post")).lower()
+    chosen_path = target_path
+
+    if not chosen_path or chosen_path not in paths or not isinstance(paths[chosen_path].get(method_key), dict):
+        chosen_path = None
+        for cand_path, cand_ops in paths.items():
+            if not isinstance(cand_ops, dict) or not isinstance(cand_ops.get(method_key), dict):
+                continue
+            op = cand_ops[method_key]
+            if direction == "response" and isinstance(op.get("responses"), dict):
+                chosen_path = cand_path
+                break
+            if direction != "response" and isinstance(op.get("requestBody"), dict):
+                chosen_path = cand_path
+                break
+
+    if not chosen_path:
+        return {}
+
+    operation = paths.get(chosen_path, {}).get(method_key, {}) or {}
+    if direction == "response":
+        responses = operation.get("responses", {}) or {}
+        resp_obj = responses.get("200") or responses.get("201")
+        if resp_obj is None:
+            for code, candidate_resp in responses.items():
+                if str(code).startswith("2"):
+                    resp_obj = candidate_resp
+                    break
+        schema = (
+            (resp_obj or {})
+            .get("content", {})
+            .get("application/json", {})
+            .get("schema", {})
+        ) or {}
+        if schema.get("type") == "array" and isinstance(schema.get("items"), dict):
+            return schema["items"]
+        return schema
+
+    return (
+        operation.get("requestBody", {})
+        .get("content", {})
+        .get("application/json", {})
+        .get("schema", {})
+    ) or {}
+
+
 @app.post("/api/adapter/verify", response_model=WasmVerifyResponse, tags=["WebAssembly Adapter"])
 @app.post("/adapter/verify", response_model=WasmVerifyResponse, include_in_schema=False)
 async def verify_adapter_contract(payload: WasmVerifyRequest) -> WasmVerifyResponse:
-    """Fetches live sample payloads (if URLs supplied), runs the compiled WASM adapter
-    via Wasmtime, and verifies field-by-field parity against the expected V1 contract.
+    """Executes the compiled WASM adapter via Wasmtime and verifies the transformed output
+    against either an expected payload (exact parity) or a target OpenAPI schema contract.
     """
     try:
-        v2_input = payload.v2_payload
+        v2_input = payload.input_payload if payload.input_payload is not None else payload.v2_payload
         expected_v1 = payload.expected_v1_payload
 
         if v2_input is None and payload.v2_base_url:
@@ -399,10 +461,16 @@ async def verify_adapter_contract(payload: WasmVerifyRequest) -> WasmVerifyRespo
                 raise HTTPException(status_code=400, detail="Fetched V1 sample payload must be a JSON object.")
             expected_v1 = fetched_v1
 
-        if v2_input is None or expected_v1 is None:
+        if v2_input is None:
             raise HTTPException(
                 status_code=400,
-                detail="Both V2 input payload (or v2_base_url) and expected V1 payload (or v1_base_url) are required.",
+                detail="Input payload (input_payload/v2_payload or v2_base_url) is required.",
+            )
+
+        if expected_v1 is None and not (payload.target_spec and payload.target_spec.strip()):
+            raise HTTPException(
+                status_code=400,
+                detail="Either expected_v1_payload (or v1_base_url) or target_spec is required for verification.",
             )
 
         exec_res = execute_wasm_adapter(
@@ -422,27 +490,63 @@ async def verify_adapter_contract(payload: WasmVerifyRequest) -> WasmVerifyRespo
             )
 
         actual = exec_res.output_payload
-        differences: List[str] = []
-        all_keys = sorted(set(expected_v1.keys()) | set(actual.keys()))
-        for key in all_keys:
-            if key not in actual:
-                differences.append(f"Missing expected V1 key '{key}' (expected {expected_v1[key]!r}).")
-            elif key not in expected_v1:
-                differences.append(f"Unexpected extra key '{key}' in WASM output ({actual[key]!r}).")
-            elif actual[key] != expected_v1[key]:
-                differences.append(
-                    f"Value mismatch on '{key}': expected {expected_v1[key]!r}, got {actual[key]!r}."
-                )
 
+        if expected_v1 is not None:
+            differences: List[str] = []
+            all_keys = sorted(set(expected_v1.keys()) | set(actual.keys()))
+            for key in all_keys:
+                if key not in actual:
+                    differences.append(f"Missing expected key '{key}' (expected {expected_v1[key]!r}).")
+                elif key not in expected_v1:
+                    differences.append(f"Unexpected extra key '{key}' in WASM output ({actual[key]!r}).")
+                elif actual[key] != expected_v1[key]:
+                    differences.append(
+                        f"Value mismatch on '{key}': expected {expected_v1[key]!r}, got {actual[key]!r}."
+                    )
+
+            return WasmVerifyResponse(
+                passed=len(differences) == 0,
+                adapter_id=payload.adapter_id,
+                v2_input=v2_input,
+                wasm_output=actual,
+                expected_v1=expected_v1,
+                differences=differences,
+                execution_time_ms=exec_res.execution_time_ms,
+                verification_notes="Verified exact field-by-field parity against expected target payload.",
+            )
+
+        # OpenAPI target schema validation mode (for pasted/uploaded specs)
+        target_schema = _extract_target_contract_schema(
+            raw_spec=payload.target_spec or "",
+            target_path=payload.target_path,
+            target_method=payload.target_method,
+            direction=payload.direction,
+        )
+        if not target_schema:
+            return WasmVerifyResponse(
+                passed=False,
+                adapter_id=payload.adapter_id,
+                v2_input=v2_input,
+                wasm_output=actual,
+                expected_v1=None,
+                differences=["Could not locate target OpenAPI request/response schema in target specification."],
+                execution_time_ms=exec_res.execution_time_ms,
+                verification_notes="Target OpenAPI contract schema could not be extracted.",
+            )
+
+        schema_validation = validate_payload_against_schema(actual, target_schema)
         return WasmVerifyResponse(
-            passed=len(differences) == 0,
+            passed=schema_validation.is_valid,
             adapter_id=payload.adapter_id,
             v2_input=v2_input,
             wasm_output=actual,
-            expected_v1=expected_v1,
-            differences=differences,
+            expected_v1=None,
+            differences=schema_validation.validation_errors,
             execution_time_ms=exec_res.execution_time_ms,
+            verification_notes=schema_validation.notes,
         )
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
     except DiscoveryError as disc_err:
         raise HTTPException(status_code=disc_err.status_code, detail=disc_err.detail)
     except HTTPException:
