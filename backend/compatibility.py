@@ -545,8 +545,8 @@ def reason_with_gemini(
     """
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("LLM_API_KEY")
     if not api_key:
-        # Fallback to local heuristic reasoner
-        return generate_heuristic_reasoning(changes, v1_schema_info, v2_schema_info), "deterministic_heuristic (No GEMINI_API_KEY provided)"
+        # Local rule-based compatibility engine when no API key is configured
+        return generate_heuristic_reasoning(changes, v1_schema_info, v2_schema_info), "Rule-Based Compatibility Engine"
 
     try:
         from google import genai
@@ -625,10 +625,10 @@ CRITICAL INSTRUCTIONS:
         return ai_map, f"Google Gemini ({model_name})"
 
     except Exception as exc:
-        # Graceful fallback on API error or network failure
-        print(f"[APIBridge AI] Gemini reasoning error: {exc}. Falling back to deterministic reasoner.")
+        # Clean fallback when external AI API is unreachable or rejected
+        print(f"[APIBridge AI] Gemini API unavailable ({type(exc).__name__}); using rule-based compatibility engine.")
         fallback = generate_heuristic_reasoning(changes, v1_schema_info, v2_schema_info)
-        return fallback, f"deterministic_heuristic (Fallback due to: {type(exc).__name__})"
+        return fallback, "Rule-Based Compatibility Engine"
 
 
 _SYNONYM_GROUPS = [
@@ -1133,17 +1133,64 @@ def generate_heuristic_reasoning(
                 missing_information=f"Client application update required to collect user '{param_name}'.",
             )
 
-        # Default fallback analysis
+        # Default analysis: always provide a useful, concrete suggested action for breaking changes
         else:
             is_break = c.category == ChangeCategory.BREAKING
+            missing_info: Optional[str] = None
+            if not is_break:
+                suggestion = "No action required; backward compatible."
+            elif ctype == "PATH_REMOVED":
+                target_label = c.path or c.v1_value or loc
+                suggestion = (
+                    f"Restore route alias '{target_label}' in a gateway/proxy or migrate legacy callers "
+                    f"to the replacement v2 endpoint."
+                )
+            elif ctype == "METHOD_REMOVED":
+                method_label = (c.method or "HTTP method").upper()
+                path_label = c.path or loc
+                suggestion = (
+                    f"Retain a deprecation handler for {method_label} '{path_label}' or update clients "
+                    f"to use a supported v2 operation."
+                )
+            elif ctype == "RESPONSE_CODE_REMOVED":
+                path_label = c.path or loc
+                suggestion = (
+                    f"Map v2 HTTP status codes back to '{c.v1_value}' in a compatibility proxy on "
+                    f"'{path_label}' or update client status checks."
+                )
+            elif ctype == "REQUEST_BODY_FIELD_REMOVED":
+                field_label = c.v1_value or "field"
+                suggestion = (
+                    f"Drop deprecated request field '{field_label}' before forwarding to v2, or add a "
+                    f"manual rename rule if it maps to a new property."
+                )
+            elif ctype == "RESPONSE_FIELD_REMOVED":
+                field_label = c.v1_value or "field"
+                suggestion = (
+                    f"Supply a derived fallback for '{field_label}' in the response adapter if computable, "
+                    f"or update legacy consumers to stop reading '{field_label}'."
+                )
+            elif ctype in ("PARAM_REQUIRED_ADDED", "REQUEST_BODY_FIELD_REQUIRED_ADDED"):
+                field_label = c.v2_value or "parameter"
+                suggestion = (
+                    f"Update client payloads to supply required '{field_label}', or configure a safe "
+                    f"static default value if applicable."
+                )
+                missing_info = f"Client or configuration input required to supply '{field_label}'."
+            else:
+                suggestion = (
+                    f"Review breaking contract change on '{c.path or loc}' and apply an endpoint-specific "
+                    f"adapter rule or client update."
+                )
+
             results[cid] = GeminiChangeAnalysis(
                 change_id=cid,
                 explanation=c.description,
                 impact=c.breaking_reason or "No breaking client impact detected.",
                 suspected_rename=None,
-                suggested_fix="No automated transformation required." if not is_break else "Manual schema review recommended.",
+                suggested_fix=suggestion,
                 can_automate=False,
-                missing_information="Change requires custom business handling." if is_break else None,
+                missing_information=missing_info,
             )
 
     return results
@@ -1246,7 +1293,11 @@ def analyze_and_generate_fixes(
             if not is_resp:
                 request_transformations.append(instr)
             fix_status = FixStatus.FIX_GENERATED if ai_item.can_automate else FixStatus.MANUAL_INTERVENTION_REQUIRED
-        elif status == CompatibilityStatus.POTENTIALLY_BREAKING and not can_auto and not (ai_item and ai_item.can_automate):
+        elif ai_item and ai_item.can_automate:
+            fix_status = FixStatus.FIX_GENERATED
+        elif ai_item and ai_item.missing_information and not ai_item.can_automate:
+            fix_status = FixStatus.MANUAL_INTERVENTION_REQUIRED
+        elif status == CompatibilityStatus.POTENTIALLY_BREAKING and not can_auto and not (ai_item and ai_item.can_automate) and not (ai_item and ai_item.suggested_fix):
             fix_status = FixStatus.MANUAL_INTERVENTION_REQUIRED
 
         effective_can_auto = (can_auto and (ai_item.can_automate if ai_item else True)) or ai_automated

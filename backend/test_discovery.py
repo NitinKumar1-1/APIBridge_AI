@@ -1,7 +1,6 @@
-"""Isolated Unit Tests for Stage 5: OpenAPI Discovery & Live Comparison Endpoints.
+"""Isolated Unit Tests for OpenAPI Discovery & Live Comparison Endpoints.
 
 Uses httpx.MockTransport to simulate upstream API services without requiring live ports.
-Real end-to-end tests against running V1/V2 services live in demo-environment/integration-tests/.
 """
 
 import json

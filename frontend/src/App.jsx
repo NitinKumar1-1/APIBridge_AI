@@ -40,6 +40,42 @@ function formatTransformationLogic(t) {
   return t.description || t.action
 }
 
+function classifyFixTier(item) {
+  if (!item) return 'COMPATIBLE'
+  if (item.compatibility_status === 'COMPATIBLE') return 'COMPATIBLE'
+  if (item.fix_status === 'FIX_VALIDATED' || item.fix_status === 'FIX_GENERATED') {
+    return 'AUTO_FIXED'
+  }
+  if (item.fix_status === 'MANUAL_INTERVENTION_REQUIRED') {
+    return 'MANUAL_REQUIRED'
+  }
+  return 'SUGGESTION_AVAILABLE'
+}
+
+function summarizeFixCounts(fixResult) {
+  const counts = {
+    autoFixed: 0,
+    suggestionsAvailable: 0,
+    manualRequired: 0,
+    compatible: 0,
+  }
+  if (!fixResult || !Array.isArray(fixResult.items)) return counts
+  for (const item of fixResult.items) {
+    const tier = classifyFixTier(item)
+    if (tier === 'AUTO_FIXED') counts.autoFixed += 1
+    else if (tier === 'MANUAL_REQUIRED') counts.manualRequired += 1
+    else if (tier === 'SUGGESTION_AVAILABLE') counts.suggestionsAvailable += 1
+    else counts.compatible += 1
+  }
+  return counts
+}
+
+function formatEngineLabel(provider) {
+  if (!provider) return 'Not Run'
+  if (String(provider).startsWith('Google Gemini')) return provider
+  return 'Rule-Based Compatibility Engine'
+}
+
 function App() {
   const [activeNav, setActiveNav] = useState('overview')
 
@@ -556,6 +592,7 @@ function App() {
   })
 
   const activeDirResolved = resolveEffectiveDirection(fixResult)
+  const fixCounts = summarizeFixCounts(fixResult)
   const specV1Lines = specV1 ? specV1.split('\n').length : 0
   const specV2Lines = specV2 ? specV2.split('\n').length : 0
 
@@ -636,7 +673,7 @@ function App() {
             <div>
               <h1 className="panel-title">Compatibility Repair Pipeline</h1>
               <p className="panel-desc">
-                Deterministic OpenAPI comparison, AI compatibility reasoning, native Rust/WebAssembly adapter compilation, and real Wasmtime verification.
+                Deterministic OpenAPI comparison, rule-based/optional Gemini compatibility analysis, native Rust/WebAssembly compilation, and real Wasmtime verification.
               </p>
             </div>
             <div className="btn-row">
@@ -660,11 +697,38 @@ function App() {
             </div>
           </div>
 
+          <div className="metrics-strip">
+            <div className="metric-box">
+              <span className="metric-label">Breaking Changes</span>
+              <span className={`metric-value ${diffResult?.breaking_count ? 'danger' : ''}`}>
+                {diffResult ? diffResult.breaking_count : 0}
+              </span>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">Auto Fixed</span>
+              <span className="metric-value success">{fixCounts.autoFixed}</span>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">Suggestion Available</span>
+              <span className="metric-value amber">{fixCounts.suggestionsAvailable}</span>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">Manual Input Required</span>
+              <span className="metric-value danger">{fixCounts.manualRequired}</span>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">Analysis Engine</span>
+              <span className="metric-value amber" style={{ fontSize: '13px' }}>
+                {fixResult ? formatEngineLabel(fixResult.ai_provider) : 'Rule-Based Ready'}
+              </span>
+            </div>
+          </div>
+
           <div className="workflow-list">
             <div className={`workflow-item ${specV1 && specV2 ? 'done' : ''}`}>
               <span className="workflow-step-num">STEP 01</span>
               <h3>Provide V1 &amp; V2 Specs</h3>
-              <p>Paste JSON/YAML, upload `.yaml`/`.json` files, or discover specs from URLs.</p>
+              <p>Paste JSON/YAML, upload <code>.yaml</code>/<code>.json</code> files, or discover specs from URLs.</p>
             </div>
             <div className={`workflow-item ${diffResult ? 'done' : ''}`}>
               <span className="workflow-step-num">STEP 02</span>
@@ -684,7 +748,7 @@ function App() {
             <div className={`workflow-item ${compileResult?.success ? 'done' : ''}`}>
               <span className="workflow-step-num">STEP 05</span>
               <h3>Compile WASM Adapter</h3>
-              <p>Synthesize safe Rust source and compile a `wasm32-wasip1` binary via Cargo.</p>
+              <p>Synthesize safe Rust source and compile a <code>wasm32-wasip1</code> binary via Cargo.</p>
             </div>
             <div className={`workflow-item ${wasmInputPayload.trim() ? 'done' : ''}`}>
               <span className="workflow-step-num">STEP 06</span>
@@ -694,7 +758,7 @@ function App() {
             <div className={`workflow-item ${execResult ? 'done' : ''}`}>
               <span className="workflow-step-num">STEP 07</span>
               <h3>Execute Adapter</h3>
-              <p>Run the actual `.wasm` module in Wasmtime and compare input vs output side by side.</p>
+              <p>Run the actual <code>.wasm</code> module in Wasmtime and compare input vs output side by side.</p>
             </div>
             <div className={`workflow-item ${verifyResult?.passed ? 'done' : ''}`}>
               <span className="workflow-step-num">STEP 08</span>
@@ -712,7 +776,7 @@ function App() {
             <div>
               <h1 className="panel-title">API Version Comparison</h1>
               <p className="panel-desc">
-                Supply OpenAPI V1 and V2 specifications via paste, file upload, built-in samples, or live `/openapi.json` URL discovery.
+                Supply OpenAPI V1 and V2 specifications via paste, file upload, built-in samples, or live <code>/openapi.json</code> URL discovery.
               </p>
             </div>
             <div className="btn-row">
@@ -1052,28 +1116,26 @@ function App() {
             <>
               <div className="metrics-strip">
                 <div className="metric-box">
-                  <span className="metric-label">Engine Provider</span>
+                  <span className="metric-label">Analysis Engine</span>
                   <span className="metric-value amber" style={{ fontSize: '13px' }}>
-                    {fixResult.ai_provider}
+                    {formatEngineLabel(fixResult.ai_provider)}
                   </span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Auto Fixed</span>
+                  <span className="metric-value success">{fixCounts.autoFixed}</span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Suggestion Available</span>
+                  <span className="metric-value amber">{fixCounts.suggestionsAvailable}</span>
+                </div>
+                <div className="metric-box">
+                  <span className="metric-label">Manual Input Required</span>
+                  <span className="metric-value danger">{fixCounts.manualRequired}</span>
                 </div>
                 <div className="metric-box">
                   <span className="metric-label">Compatible</span>
-                  <span className="metric-value success">{fixResult.compatible_count}</span>
-                </div>
-                <div className="metric-box">
-                  <span className="metric-label">Potentially Breaking</span>
-                  <span className="metric-value amber">{fixResult.potentially_breaking_count}</span>
-                </div>
-                <div className="metric-box">
-                  <span className="metric-label">Incompatible</span>
-                  <span className="metric-value danger">{fixResult.incompatible_count}</span>
-                </div>
-                <div className="metric-box">
-                  <span className="metric-label">Fixes Ready</span>
-                  <span className="metric-value success">
-                    {fixResult.fixes_validated_count + fixResult.fixes_generated_count}
-                  </span>
+                  <span className="metric-value success">{fixCounts.compatible}</span>
                 </div>
               </div>
 
@@ -1084,8 +1146,8 @@ function App() {
                       <th>Change &amp; Location</th>
                       <th>Old Field(s)</th>
                       <th>New Field(s)</th>
-                      <th>Transformation Logic</th>
-                      <th>Status &amp; Reasoning</th>
+                      <th>Suggested Action &amp; Rule</th>
+                      <th>Resolution Status &amp; Context</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1105,10 +1167,26 @@ function App() {
                               .map((r) => (r.to_fields ? r.to_fields.join(', ') : r.to_field || '—'))
                               .join(' | ')
                           : '—'
-                      const logicText =
-                        rules.length > 0
-                          ? rules.map((r) => formatTransformationLogic(r)).join('; ')
-                          : item.suggested_fix || 'Manual review / no automated rule'
+                      const ruleLogicText =
+                        rules.length > 0 ? rules.map((r) => formatTransformationLogic(r)).join('; ') : null
+
+                      const tier = classifyFixTier(item)
+                      const tierBadgeClass =
+                        tier === 'AUTO_FIXED'
+                          ? 'validated'
+                          : tier === 'SUGGESTION_AVAILABLE'
+                          ? 'amber'
+                          : tier === 'MANUAL_REQUIRED'
+                          ? 'fail'
+                          : 'compatible'
+                      const tierLabel =
+                        tier === 'AUTO_FIXED'
+                          ? 'AUTO FIXED'
+                          : tier === 'SUGGESTION_AVAILABLE'
+                          ? 'SUGGESTION AVAILABLE'
+                          : tier === 'MANUAL_REQUIRED'
+                          ? 'MANUAL INPUT REQUIRED'
+                          : 'COMPATIBLE'
 
                       const statusLower = item.compatibility_status.toLowerCase()
                       return (
@@ -1129,25 +1207,29 @@ function App() {
                           <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent-amber-bright)' }}>
                             {newFieldText}
                           </td>
-                          <td style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}>
-                            {logicText}
+                          <td>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                              {ruleLogicText && (
+                                <span style={{ fontFamily: 'var(--font-mono)', fontSize: '12px', color: 'var(--text-primary)' }}>
+                                  {ruleLogicText}
+                                </span>
+                              )}
+                              <span style={{ fontSize: '12.5px', color: ruleLogicText ? 'var(--text-secondary)' : 'var(--text-primary)' }}>
+                                {item.suggested_fix || item.compatibility_reason}
+                              </span>
+                            </div>
                           </td>
                           <td>
                             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                              <span
-                                className={`badge ${
-                                  item.fix_status === 'FIX_VALIDATED' || item.fix_status === 'FIX_GENERATED'
-                                    ? 'validated'
-                                    : item.fix_status === 'MANUAL_INTERVENTION_REQUIRED'
-                                    ? 'fail'
-                                    : ''
-                                }`}
-                              >
-                                {item.fix_status}
-                              </span>
+                              <span className={`badge ${tierBadgeClass}`}>{tierLabel}</span>
                               <span style={{ fontSize: '12px' }}>
                                 {item.gemini_explanation || item.compatibility_reason}
                               </span>
+                              {item.missing_information && (
+                                <span style={{ fontSize: '11.5px', color: 'var(--status-danger-text)' }}>
+                                  Input needed: {item.missing_information}
+                                </span>
+                              )}
                               {item.suspected_rename && (
                                 <span style={{ fontSize: '11.5px', color: 'var(--accent-amber-bright)' }}>
                                   Rename match: {item.suspected_rename}
@@ -1173,7 +1255,7 @@ function App() {
             <div>
               <h1 className="panel-title">Rust Source &amp; WebAssembly Adapter</h1>
               <p className="panel-desc">
-                Generates deterministic Rust code (`serde_json` + WASI stdio) from compatibility rules and compiles it to `wasm32-wasip1`.
+                Generates deterministic Rust code (<code>serde_json</code> + WASI stdio) from compatibility rules and compiles it to <code>wasm32-wasip1</code>.
               </p>
             </div>
             <div className="btn-row">
@@ -1222,7 +1304,7 @@ function App() {
 
           {!adapterSpec && !compileResult ? (
             <div className="empty-box">
-              <span>No adapter generated yet. Click Generate &amp; Compile WASM to build the `.wasm` binary.</span>
+              <span>No adapter generated yet. Click Generate &amp; Compile WASM to build the <code>.wasm</code> binary.</span>
               <button
                 type="button"
                 className="btn btn-primary"
@@ -1313,7 +1395,7 @@ function App() {
               {rustSource && (
                 <div className="editor-pane">
                   <div className="editor-header">
-                    <span className="editor-title">Synthesized Rust Source (`src/main.rs`)</span>
+                    <span className="editor-title">Synthesized Rust Source (<code>src/main.rs</code>)</span>
                     <button type="button" className="btn btn-sm" onClick={copyRustSource}>
                       {copiedRust ? 'Copied' : 'Copy Source'}
                     </button>
@@ -1344,7 +1426,7 @@ function App() {
             <div>
               <h1 className="panel-title">WASM Execution &amp; Contract Verification</h1>
               <p className="panel-desc">
-                Runs the compiled `.wasm` module via Wasmtime on a sample JSON payload and validates output against the target API contract.
+                Runs the compiled <code>.wasm</code> module via Wasmtime on a sample JSON payload and validates output against the target API contract.
               </p>
             </div>
             <div className="btn-row">
@@ -1466,31 +1548,48 @@ function App() {
             />
           </details>
 
-          {verifyResult && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div className={`verdict-box ${verifyResult.passed ? 'pass' : 'fail'}`}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-                  <span className={`verdict-stamp ${verifyResult.passed ? 'pass' : 'fail'}`}>
-                    {verifyResult.passed ? 'PASS' : 'FAIL'}
-                  </span>
-                  <span style={{ fontSize: '13.5px', fontWeight: 600 }}>
-                    {verifyResult.passed
-                      ? 'Transformed WASM output conforms to the target API contract.'
-                      : 'Transformed WASM output failed target API contract verification.'}
+          {(execResult || verifyResult) && (
+            <div className="sub-surface">
+              {verifyResult ? (
+                <div className={`verdict-box ${verifyResult.passed ? 'pass' : 'fail'}`}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                    <span className={`verdict-stamp ${verifyResult.passed ? 'pass' : 'fail'}`}>
+                      {verifyResult.passed ? 'PASS' : 'FAIL'}
+                    </span>
+                    <span style={{ fontSize: '13.5px', fontWeight: 600 }}>
+                      {verifyResult.passed
+                        ? 'Verification Status: PASS — Transformed WASM output conforms to the target API contract.'
+                        : 'Verification Status: FAIL — Transformed WASM output failed target API contract checks.'}
+                    </span>
+                  </div>
+                  <div className="btn-row">
+                    <span className="badge">{verifyResult.adapter_id}</span>
+                    <span className="badge amber">
+                      Wasmtime: {Number(verifyResult.execution_time_ms).toFixed(2)} ms
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="verdict-box">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                    <span className="badge amber">EXECUTED</span>
+                    <span style={{ fontSize: '13.5px', fontWeight: 600 }}>
+                      Wasmtime transformation succeeded (click &quot;Execute &amp; Verify Contract&quot; for PASS/FAIL schema check).
+                    </span>
+                  </div>
+                  <span className="badge amber">
+                    Wasmtime: {Number(execResult.latencyMs).toFixed(2)} ms
                   </span>
                 </div>
-                <span className="badge amber">
-                  Wasmtime: {Number(verifyResult.execution_time_ms).toFixed(2)} ms
-                </span>
-              </div>
+              )}
 
-              {verifyResult.verification_notes && (
+              {verifyResult?.verification_notes && (
                 <div style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>
                   {verifyResult.verification_notes}
                 </div>
               )}
 
-              {verifyResult.differences && verifyResult.differences.length > 0 && (
+              {verifyResult?.differences && verifyResult.differences.length > 0 && (
                 <div className="alert error" style={{ flexDirection: 'column', gap: '6px' }}>
                   <strong>Contract Mismatches:</strong>
                   <ul style={{ paddingLeft: '18px' }}>
@@ -1500,6 +1599,38 @@ function App() {
                   </ul>
                 </div>
               )}
+
+              <div className="field-group">
+                <span className="field-label">
+                  Applied WASM Adapter Rules ({adapterSpec?.rules?.length || 0})
+                </span>
+                {adapterSpec?.rules?.length > 0 ? (
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Rule</th>
+                          <th>Direction</th>
+                          <th>Transformation</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {adapterSpec.rules.map((r) => (
+                          <tr key={r.rule_id}>
+                            <td style={{ fontFamily: 'var(--font-mono)' }}>{r.rule_id}</td>
+                            <td style={{ fontFamily: 'var(--font-mono)' }}>{r.direction}</td>
+                            <td style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-primary)' }}>
+                              {formatTransformationLogic(r)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <span className="editor-meta">No transformation rules recorded on active adapter.</span>
+                )}
+              </div>
             </div>
           )}
         </section>

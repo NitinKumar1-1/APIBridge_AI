@@ -3,6 +3,7 @@ and Wasmtime Execution.
 """
 
 from pathlib import Path
+import shutil
 import pytest
 from adapter_compiler import (
     AdapterRuleSpec,
@@ -21,6 +22,15 @@ from compatibility import (
     TransformationInstruction,
 )
 from diff_engine import OpenAPIDiffEngine
+
+
+@pytest.fixture(scope="module", autouse=True)
+def cleanup_test_adapter_dirs():
+    """Remove temporary adapter directories created by API endpoint tests after suite completes."""
+    yield
+    adapters_dir = Path(__file__).parent / "adapters"
+    for name in ("test_adapter_user", "test_verify_orders_resp"):
+        shutil.rmtree(adapters_dir / name, ignore_errors=True)
 
 
 @pytest.fixture

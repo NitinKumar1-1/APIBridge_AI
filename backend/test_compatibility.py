@@ -473,3 +473,30 @@ def test_version_migrated_routes_generate_directional_rules(engine):
     assert ("order_status", "status") in resp_pairs
 
 
+def test_all_breaking_changes_have_useful_suggestions_and_honest_provider(engine, monkeypatch):
+    """Verify every breaking change gets an actionable suggestion and offline mode reports Rule-Based Compatibility Engine."""
+    from pathlib import Path
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+
+    samples_dir = Path(__file__).parent / "samples"
+    v1_raw = (samples_dir / "v1_user_service.yaml").read_text(encoding="utf-8")
+    v2_raw = (samples_dir / "v2_user_service.yaml").read_text(encoding="utf-8")
+
+    diff = engine.compare(v1_raw, v2_raw)
+    res = analyze_and_generate_fixes(
+        diff_summary=diff,
+        v1_spec_raw=v1_raw,
+        v2_spec_raw=v2_raw,
+        target_path="/users",
+        target_method="post",
+    )
+
+    assert res.ai_provider == "Rule-Based Compatibility Engine"
+    for item in res.items:
+        if item.compatibility_status != CompatibilityStatus.COMPATIBLE:
+            assert item.suggested_fix and len(item.suggested_fix.strip()) > 15
+            assert "Manual schema review recommended" not in item.suggested_fix
+
+
