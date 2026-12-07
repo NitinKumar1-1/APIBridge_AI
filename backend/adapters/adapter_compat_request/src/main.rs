@@ -5,8 +5,8 @@
 //! Source API:   v1.0.0
 //! Target API:   v2.0.0
 //! Target Route: /users [POST]
-//! Rules Count:  1
-//! Generated at: 2026-12-05T09:10:58.603572+00:00
+//! Rules Count:  4
+//! Generated at: 2026-12-05T10:14:40.002748+00:00
 
 use std::io::{self, Read};
 use serde_json::Value;
@@ -100,9 +100,32 @@ pub fn transform_payload(mut payload: Value) -> Result<Value, String> {
         None => return Err("Expected JSON root to be an object".to_string()),
     };
 
-    // RULE-0001: Convert field 'age' to integer
-    if let Some(val) = obj.get_mut("age") {
-        match "integer" {
+    // RULE-0001: Set default value for 'tenant_id'
+    if !obj.contains_key("tenant_id") {
+        obj.insert("tenant_id".to_string(), serde_json::json!("default"));
+    }
+
+    // RULE-0002: Split 'full_name' into [first_name, last_name]
+    if let Some(Value::String(s)) = obj.remove("full_name") {
+        let parts: Vec<&str> = s.split(" ").collect();
+        let part0 = parts.get(0).copied().unwrap_or("");
+        let part1 = if parts.len() > 1 { parts[1..].join(" ") } else { String::new() };
+        obj.insert("first_name".to_string(), Value::String(part0.to_string()));
+        obj.insert("last_name".to_string(), Value::String(part1));
+    }
+
+    // RULE-0003: Split 'full_name' into [first_name, last_name]
+    if let Some(Value::String(s)) = obj.remove("full_name") {
+        let parts: Vec<&str> = s.split(" ").collect();
+        let part0 = parts.get(0).copied().unwrap_or("");
+        let part1 = if parts.len() > 1 { parts[1..].join(" ") } else { String::new() };
+        obj.insert("first_name".to_string(), Value::String(part0.to_string()));
+        obj.insert("last_name".to_string(), Value::String(part1));
+    }
+
+    // RULE-0004: Convert field 'id' to string
+    if let Some(val) = obj.get_mut("id") {
+        match "string" {
             "string" => {
                 let s = match val {
                     Value::String(s) => s.clone(),
